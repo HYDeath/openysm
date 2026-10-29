@@ -1,0 +1,120 @@
+plugins {
+    id 'java'
+}
+
+java {
+    toolchain {
+        // The vendored OpenYSM core classes are compiled for Java 25, and this proxy runs on a
+        // Java 25 Velocity, so compile the plugin with the same toolchain.
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+dependencies {
+    compileOnly 'com.velocitypowered:velocity-api:3.4.0-SNAPSHOT'
+    annotationProcessor 'com.velocitypowered:velocity-api:3.4.0-SNAPSHOT'
+    compileOnly 'com.google.code.gson:gson:2.13.2'
+    compileOnly 'io.netty:netty-buffer:4.2.7.Final'
+    // netty-transport provides io.netty.channel.Channel, used for model-sync backpressure
+    // (waiting for the client connection's outbound buffer to drain before queueing chunks).
+    compileOnly 'io.netty:netty-transport:4.2.7.Final'
+    // JOML is used by the YSM model POJOs (RawYsmModel/folder deserializer). Velocity does not ship
+    // it, so it must be bundled into the plugin jar.
+    implementation('org.joml:joml:1.10.5') {
+        transitive = false
+    }
+    // Vendored OpenYSM core: rip.ysm.security.*, rip.ysm.algorithms.*, com.elfmcys.yesstevemodel.resource.*
+    implementation files('libs/openysm-core.jar')
+
+    // Tests (not part of the plugin jar). The Velocity API and Netty are compileOnly above because the
+    // proxy provides them at runtime; the tests need them on their own classpath.
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testImplementation 'com.velocitypowered:velocity-api:3.4.0-SNAPSHOT'
+    testImplementation 'com.google.code.gson:gson:2.13.2'
+    testImplementation 'io.netty:netty-buffer:4.2.7.Final'
+    testImplementation 'io.netty:netty-transport:4.2.7.Final'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+    testLogging {
+        events 'passed', 'failed', 'skipped'
+        showStandardStreams = true
+        exceptionFormat = 'full'
+    }
+}
+
+// Manual tools (not run by `gradle test`):
+//   gradle reloadTiming -PmodelsDir=<dir with built/custom/auth> [-PoldJar=<previous bridge jar>]
+//   gradle joinStorm [-PoldJar=<previous bridge jar>]
+tasks.register('reloadTiming', JavaExec) {
+    group = 'verification'
+    description = 'Times ModelIndex.reload() cold / warm / after a change, optionally against an older bridge jar'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'rip.ysm.velocity.ReloadTiming'
+    if (project.hasProperty('modelsDir')) { args project.property('modelsDir') }
+    if (project.hasProperty('oldJar')) { systemProperty 'oldJar', project.property('oldJar') }
+}
+
+tasks.register('joinStorm', JavaExec) {
+    group = 'verification'
+    description = 'Counts the packets one join storm produces, optionally against an older bridge jar'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'rip.ysm.velocity.JoinStormCompare'
+    if (project.hasProperty('oldJar')) { systemProperty 'oldJar', project.property('oldJar') }
+}
+
+//   gradle indexHash -PmodelsDir=<dir with built/custom/auth> -PoldJar=<previous bridge jar>
+tasks.register('indexHash', JavaExec) {
+    group = 'verification'
+    description = 'Compares the model index hash / entries / order of the new ModelIndex with the previous bridge jar'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'rip.ysm.velocity.IndexHashCompare'
+    if (project.hasProperty('modelsDir')) { args project.property('modelsDir') }
+    if (project.hasProperty('oldJar')) { systemProperty 'oldJar', project.property('oldJar') }
+}
+
+//   gradle cacheScan -PmodelsDir=<dir with built/custom/auth>
+tasks.register('cacheScan', JavaExec) {
+    group = 'verification'
+    description = 'Measures what one model-index sync costs a client: verify every cached model, copy the cache'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'rip.ysm.velocity.CacheScanCost'
+    if (project.hasProperty('modelsDir')) { args project.property('modelsDir') }
+}
+
+//   gradle parseCheck -PcheckDir=<dir with .ysm files> [-PextraClasses=<dir of newer core classes, put in front>]
+tasks.register('parseCheck', JavaExec) {
+    group = 'verification'
+    description = 'Reads every .ysm of a directory the way the bridge does, optionally with newer core classes in front'
+    def extra = project.hasProperty('extraClasses') ? files(project.property('extraClasses')) : files()
+    classpath = extra + sourceSets.test.runtimeClasspath
+    mainClass = 'rip.ysm.velocity.ParseCheck'
+    if (project.hasProperty('checkDir')) { args project.property('checkDir') }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+// Fat-jar: bundle the vendored OpenYSM core classes into the plugin jar so the proxy can
+// run YSM crypto / model parsing without an external dependency.
+jar {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from {
+        configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) }
+    }
+    exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA'
+}
+
+def unifiedOutputDir = 'E:/开发项目/瑶光/CSGO专属/构建'
+
+tasks.register('publishPlugin', Copy) {
+    description = 'Copy the Velocity bridge jar to the shared CSGO output folder'
+    doNotTrackState('Unified output directory also holds other project jars')
+    dependsOn tasks.named('jar')
+    from(tasks.named('jar').map { it.archiveFile })
+    into(unifiedOutputDir)
+}

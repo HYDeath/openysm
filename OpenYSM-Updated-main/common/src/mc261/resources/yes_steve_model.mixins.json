@@ -1,0 +1,35 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.elfmcys.yesstevemodel.mixin",
+  "plugin": "com.elfmcys.yesstevemodel.mixin.plugin.MixinTweaker",
+  "compatibilityLevel": "JAVA_21",
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "client": [
+    "client.EntityRenderDispatcherAccessor",
+    "client.EntityRenderDispatcherMixin",
+    "client.EntityRenderStateMixin",
+    "client.EntityRendererMixin",
+    "client.FishingHookAccessor",
+    "client.GuiEntityRendererMixin",
+    "client.GuiGraphicsExtractorAccessor",
+    "client.InventoryScreenMixin",
+    "client.LivingEntityAccessor",
+    "client.LivingRendererMixin",
+    "client.PauseScreenMixin",
+    "client.ScreenAccessor",
+    "client.ThrowableItemProjectileAccessor",
+    "client.BufferSourceMixin",
+    "client.WorldRendererMixin",
+    "client.GlBufferAccessor"
+  ],
+  "mixins": [
+    "AbstractArrowEntityMixin",
+    "ConnectionAccessor",
+    "ProjectileEntityMixin",
+    "ServerCommonPacketListenerImplMixin",
+    "ServerPlayerMixin"
+  ]
+}

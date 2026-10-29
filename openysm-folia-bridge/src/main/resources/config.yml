@@ -1,0 +1,11 @@
+channel: yes_steve_model:2_6_0
+allow-upload: false
+relay-model-sync: true
+relay-animation-expression: true
+relay-swing-arm: true
+relay-player-state: true
+send-version-on-join: true
+player-state-interval-ticks: 10
+allow-local-models: false
+default-model-id: misc/1_alex
+default-texture-id: tartaric_acid

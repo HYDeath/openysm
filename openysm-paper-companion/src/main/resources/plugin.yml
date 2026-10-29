@@ -1,0 +1,7 @@
+name: OpenYSMCompanion
+version: 1.0.0
+main: rip.ysm.companion.OpenYSMCompanion
+api-version: '1.21'
+folia-supported: true
+description: Backend companion for the OpenYSM Velocity bridge (reports entity ids and forwards projectile/vehicle events).
+author: OpenYSM

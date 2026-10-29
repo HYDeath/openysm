@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "yes_steve_model",
+  "version": "${version}",
+  "name": "Yes Steve Model",
+  "description": "",
+  "authors": ["Tianjin Accessible Care Innovation Development Co., Ltd."],
+  "contact": {
+    "homepage": ""  },
+  "license": "MIT",
+  "icon": "yesstevemodel.png",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.elfmcys.yesstevemodel.fabric.YesSteveModelFabric"
+    ],
+    "client": [
+      "com.elfmcys.yesstevemodel.fabric.client.YesSteveModelFabricClient"
+    ]
+  },
+  "mixins": [
+    "yes_steve_model.mixins.json",
+    "yes_steve_model_fabric.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": "${loader_dep}",
+    "fabric-api": "${fabric_api_dep}",
+    "architectury": "${architectury_dep}",
+    "minecraft": "${minecraft_dep}",
+    "java": ">=25"
+  },
+    "jars": [
+        {
+            "file": "META-INF/jars/ImageStream--SNAPSHOT.jar"
+        }
+    ],
+    "suggests": {
+    "another-mod": "*"
+  }
+}

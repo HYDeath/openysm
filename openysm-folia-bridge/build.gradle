@@ -1,0 +1,39 @@
+plugins {
+    id 'java'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+dependencies {
+    compileOnly 'io.papermc.paper:paper-api:26.1.2.build.64-stable'
+    compileOnly 'com.google.code.gson:gson:2.13.2'
+    compileOnly 'io.netty:netty-buffer:4.2.7.Final'
+    // JOML is used by the YSM model POJOs (RawYsmModel/folder deserializer). Paper/Folia do not
+    // ship it on the plugin classpath, so it must be bundled into the plugin jar.
+    implementation('org.joml:joml:1.10.5') {
+        transitive = false
+    }
+    // Vendored OpenYSM core (com.elfmcys.yesstevemodel.*, rip.ysm.security.*, rip.ysm.algorithms.*).
+    // Bundled (implementation) because this Folia server does not provide these classes at runtime.
+    implementation files('libs/openysm-core.jar')
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+// Fat-jar: bundle the vendored OpenYSM core + JOML so the Folia server can run YSM crypto /
+// model parsing. The core jar also contains a STALE copy of rip/ysm/folia/* (an older build of
+// this very plugin); strip those from the bundled deps so they can't shadow the freshly compiled
+// classes. The project's own rip/ysm/folia/* output is added separately and kept.
+jar {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from(configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) }) {
+        exclude 'rip/ysm/folia/**'
+        exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA'
+    }
+}

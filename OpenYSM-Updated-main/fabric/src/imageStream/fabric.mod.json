@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "com_github_tartaricalkaline_imagestream",
+  "version": "-SNAPSHOT",
+  "name": "ImageStream",
+  "custom": {
+    "fabric-loom:generated": true
+  }
+}

@@ -1,0 +1,20 @@
+plugins {
+    id 'java'
+}
+
+java {
+    toolchain {
+        // Paper 1.21.8 runs on Java 21. The companion is plain Bukkit API so this also loads on Folia.
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+dependencies {
+    // Compiled against 1.21.6 API (already cached, includes the Folia-compat per-entity scheduler).
+    // The companion only uses basic, stable API, so the resulting jar runs on Paper 1.21.8 and Folia.
+    compileOnly 'io.papermc.paper:paper-api:1.21.6-R0.1-SNAPSHOT'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}

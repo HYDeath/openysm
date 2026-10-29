@@ -1,0 +1,209 @@
+plugins {
+    id 'com.gradleup.shadow'
+}
+
+architectury {
+    platformSetupLoomIde()
+    fabric()
+}
+
+configurations {
+    common {
+        canBeResolved = true
+        canBeConsumed = false
+    }
+    compileClasspath.extendsFrom common
+    runtimeClasspath.extendsFrom common
+    developmentFabric.extendsFrom common
+
+    // Files in this configuration will be bundled into your mod using the Shadow plugin.
+    // Don't use the `shadow` configuration from the plugin itself as it's meant for excluding files.
+    shadowBundle {
+        canBeResolved = true
+        canBeConsumed = false
+    }
+}
+
+dependencies {
+    compileOnly "net.fabricmc:fabric-loader:$rootProject.fabric_loader_version"
+    compileOnly "net.fabricmc:sponge-mixin:0.16.5+mixin.0.8.7"
+    compileOnly "io.github.llamalad7:mixinextras-fabric:0.5.0"
+
+    compileOnly "net.fabricmc.fabric-api:fabric-api:$rootProject.fabric_api_version"
+
+    if (rootProject.ext.mc_target == '26.1.2') {
+        compileOnly files('E:/开发项目/瑶光/1/architectury-19.0.2-fabric.jar')
+    } else {
+        compileOnly "dev.architectury:architectury-fabric:$rootProject.architectury_api_version"
+    }
+    compileOnly files('C:/gbuild/openysm-maven/sbm-buffer-api.jar')
+
+    // loom-no-remap tries to nest ImageStream twice. The 26.1.2 release jar copies it in shadowJar instead.
+    if (rootProject.ext.mc_target != '26.1.2') {
+        implementation "com.github.TartaricAlkaline:ImageStream:-SNAPSHOT"
+        include "com.github.TartaricAlkaline:ImageStream:-SNAPSHOT"
+    }
+
+    // 26.3 loom exposes namedElements and rewrites @ExpectPlatform via transformProductionFabric.
+    // 26.1.2 loom-no-remap only has apiElements/runtimeElements; that runtime jar is already rewritten.
+    if (rootProject.ext.mc_target == '26.1.2') {
+        common(project(path: ':common', configuration: 'apiElements')) { transitive = false }
+        // runtimeElements leaves @ExpectPlatform as AssertionError. The production transform rewrites them.
+        shadowBundle project(path: ':common', configuration: 'transformProductionFabric')
+    } else {
+        common(project(path: ':common', configuration: 'namedElements')) { transitive = false }
+        shadowBundle project(path: ':common', configuration: 'transformProductionFabric')
+    }
+}
+
+def mc261 = rootProject.ext.mc_target == '26.1.2'
+
+processResources {
+    inputs.property 'version', project.version
+    inputs.property 'mc_target', rootProject.ext.mc_target
+
+    filesMatching('fabric.mod.json') {
+        expand version: project.version,
+                minecraft_dep: mc261 ? '~26.1' : '~26.3',
+                fabric_api_dep: mc261 ? '>=0.149.0+26.1.2' : '>=0.160.7+26.3',
+                loader_dep: mc261 ? '>=0.19.2' : '>=0.19.5',
+                architectury_dep: mc261 ? '>=19.0.2' : '>=22.0.3'
+    }
+
+    from(project(':common').sourceSets.main.resources) {
+        if (mc261) {
+            exclude 'yes_steve_model.mixins.json'
+        }
+    }
+    if (mc261) {
+        from(project(':common').file('src/mc261/resources'))
+    }
+    duplicatesStrategy = DuplicatesStrategy.INCLUDE
+}
+
+jar {
+    archiveClassifier = 'dev'
+}
+
+// Fabric Loader only puts a nested jar on the classpath when that jar has its own
+// fabric.mod.json. Loom's include task writes one; copying the raw ImageStream jar does not.
+def prepareImageStreamNest = tasks.register('prepareImageStreamNest', Zip) {
+    onlyIf { rootProject.ext.mc_target == '26.1.2' }
+    group = 'build'
+    description = 'Wraps ImageStream with the fabric.mod.json required for jar-in-jar.'
+    archiveFileName = 'ImageStream--SNAPSHOT.jar'
+    destinationDirectory = layout.buildDirectory.dir('nested-jars')
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from(file('src/imageStream'))
+    from {
+        if (rootProject.ext.mc_target != '26.1.2') {
+            return files()
+        }
+        def imageStream = configurations.detachedConfiguration(dependencies.create('com.github.TartaricAlkaline:ImageStream:-SNAPSHOT'))
+        imageStream.transitive = false
+        imageStream.files.collect { zipTree(it) }
+    }
+}
+
+shadowJar {
+    configurations = [project.configurations.shadowBundle]
+    archiveClassifier = ''
+    if (rootProject.ext.mc_target == '26.1.2') {
+        dependsOn prepareImageStreamNest
+        from(prepareImageStreamNest) {
+            into 'META-INF/jars'
+        }
+    } else {
+        dependsOn tasks.named('processIncludeJars')
+        from(tasks.named('processIncludeJars')) {
+            into 'META-INF/jars'
+        }
+    }
+}
+
+tasks.named('assemble') { dependsOn tasks.named('shadowJar') }
+tasks.named('build') { dependsOn tasks.named('shadowJar') }
+tasks.matching { it.name == 'remapJar' || it.name == 'remapSourcesJar' }.configureEach { enabled = false }
+
+tasks.register('verifyReleaseJar') {
+    group = 'verification'
+    description = 'Verifies that the Fabric release jar contains every declared mixin class.'
+    dependsOn tasks.named('shadowJar')
+
+    doLast {
+        File releaseJar = tasks.named('shadowJar', Jar).get().archiveFile.get().asFile
+        if (!releaseJar.isFile()) {
+            throw new GradleException("Release jar was not produced: ${releaseJar}")
+        }
+
+        def requiredEntries = [
+                'com/elfmcys/yesstevemodel/mixin/AbstractArrowEntityMixin.class',
+                'com/elfmcys/yesstevemodel/mixin/plugin/MixinTweaker.class',
+                'yes_steve_model.mixins.json',
+                'yes_steve_model_fabric.mixins.json',
+                'fabric.mod.json'
+        ]
+
+        def zip = new java.util.zip.ZipFile(releaseJar)
+        try {
+            def missing = requiredEntries.findAll { zip.getEntry(it) == null }
+            if (!missing.isEmpty()) {
+                throw new GradleException("Refusing to deploy incomplete OpenYSM release jar ${releaseJar.name}; missing: ${missing.join(', ')}")
+            }
+            if (rootProject.ext.mc_target == '26.1.2') {
+                def nested = zip.getEntry('META-INF/jars/ImageStream--SNAPSHOT.jar')
+                if (nested == null) {
+                    throw new GradleException("26.1.2 release jar is missing nested ImageStream")
+                }
+                def names = [] as Set
+                def nestedZip = new java.util.zip.ZipInputStream(zip.getInputStream(nested))
+                try {
+                    def entry
+                    while ((entry = nestedZip.nextEntry) != null) {
+                        names.add(entry.name)
+                    }
+                } finally {
+                    nestedZip.close()
+                }
+                def nestedRequired = [
+                        'fabric.mod.json',
+                        'rip/ysm/imagestream/avif/AvifDecoder.class',
+                        'rip/ysm/imagestream/webp/WebpDecoder.class'
+                ]
+                def nestedMissing = nestedRequired.findAll { !names.contains(it) }
+                if (!nestedMissing.isEmpty()) {
+                    throw new GradleException("Nested ImageStream is not loadable; missing: ${nestedMissing.join(', ')}")
+                }
+            }
+            if (rootProject.ext.mc_target == '26.3') {
+                def nested = zip.getEntry('META-INF/jars/ImageStream--SNAPSHOT.jar')
+                if (nested == null) {
+                    throw new GradleException("26.3 release jar is missing nested ImageStream")
+                }
+                def names = [] as Set
+                def nestedZip = new java.util.zip.ZipInputStream(zip.getInputStream(nested))
+                try {
+                    def entry
+                    while ((entry = nestedZip.nextEntry) != null) {
+                        names.add(entry.name)
+                    }
+                } finally {
+                    nestedZip.close()
+                }
+                def nestedRequired = [
+                        'fabric.mod.json',
+                        'rip/ysm/imagestream/avif/AvifDecoder.class',
+                        'rip/ysm/imagestream/webp/WebpDecoder.class'
+                ]
+                def nestedMissing = nestedRequired.findAll { !names.contains(it) }
+                if (!nestedMissing.isEmpty()) {
+                    throw new GradleException("Nested ImageStream is not loadable; missing: ${nestedMissing.join(', ')}")
+                }
+            }
+        } finally {
+            zip.close()
+        }
+    }
+}
+
+check.dependsOn verifyReleaseJar

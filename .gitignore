@@ -1,0 +1,36 @@
+# 构建缓存与产物
+**/.gradle/
+**/build/
+**/run/
+**/out/
+**/logs/
+*.log
+*.class
+*.experimental-backup
+*.viewer-lru-backup
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# 本机备份
+_backup/
+
+# 上游克隆和第三方参考源码，各自已有来源，不进这个仓库
+ModernYSM/
+OpenYSM-main/
+architectury-api-1.21.11/
+
+# 工作区根目录的依赖 jar
+/*.jar
+
+# 第三方模组包
+OpenYSM-Updated-main/libs/
+
+# 默认不提交 jar，只保留 Gradle Wrapper 和桥接插件自带的核心包
+*.jar
+!**/gradle/wrapper/gradle-wrapper.jar
+!openysm-velocity-bridge/libs/openysm-core.jar
+!openysm-folia-bridge/libs/openysm-core.jar

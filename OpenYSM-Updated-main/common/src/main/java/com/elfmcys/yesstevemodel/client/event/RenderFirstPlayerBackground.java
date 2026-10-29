@@ -1,0 +1,111 @@
+package com.elfmcys.yesstevemodel.client.event;
+
+import rip.ysm.render.YsmBufferSource;
+
+import com.elfmcys.yesstevemodel.YesSteveModel;
+import com.elfmcys.yesstevemodel.capability.PlayerCapability;
+import com.elfmcys.yesstevemodel.client.model.ModelAssembly;
+import com.elfmcys.yesstevemodel.client.renderer.CustomEntityTranslucentRenderType;
+import com.elfmcys.yesstevemodel.client.renderer.CustomPlayerRenderer;
+import com.elfmcys.yesstevemodel.client.renderer.ModelPreviewRenderer;
+import com.elfmcys.yesstevemodel.client.renderer.RendererManager;
+import com.elfmcys.yesstevemodel.config.GeneralConfig;
+import com.elfmcys.yesstevemodel.event.api.SpecialPlayerRenderEvent;
+import com.elfmcys.yesstevemodel.geckolib3.geo.NativeModelRenderer;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.math.Axis;
+import dev.architectury.event.EventResult;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.player.Player;
+
+public class RenderFirstPlayerBackground {
+    // 因为RenderHandEvent可有几率会渲染多次，所以为了避免多次渲染，这样设计
+    private static boolean currentFrameRendered = false;
+
+    private static String lastLoggedFirstPersonModel = "";
+
+    private RenderFirstPlayerBackground() {
+    }
+
+    public static void resetFrame() {
+        currentFrameRendered = false;
+    }
+
+    public static boolean onRenderHand(PoseStack poseStack, YsmBufferSource multiBufferSource, int packedLight, float partialTick) {
+        if (!YesSteveModel.isAvailable()) {
+            return false;
+        }
+        if (GeneralConfig.DISABLE_SELF_MODEL.get()) {
+            return false;
+        }
+        if (GeneralConfig.DISABLE_SELF_HANDS.get()) {
+            return false;
+        }
+        LocalPlayer player = Minecraft.getInstance().player;
+        if (player == null || currentFrameRendered) {
+            return false;
+        }
+        currentFrameRendered = true;
+        boolean[] rendered = {false};
+        PlayerCapability.get(player).ifPresent(cap -> {
+            if (!cap.isModelActive()) {
+                return;
+            }
+            String modelId = cap.getModelId();
+            ModelAssembly modelAssembly = cap.getModelAssembly();
+            if (modelAssembly == null || !modelAssembly.getAnimationBundle().getArmModel().hasCustomLimbs) {
+                if (modelAssembly != null && !modelId.equals(lastLoggedFirstPersonModel)) {
+                    var armModel = modelAssembly.getAnimationBundle().getArmModel();
+                    lastLoggedFirstPersonModel = modelId;
+                    YesSteveModel.LOGGER.info("[YSM] First-person model flags for {}: customLimbs={}, leftHand={}, rightHand={}", modelId, armModel.hasCustomLimbs, armModel.hasCustomLeftHand, armModel.hasCustomRightHand);
+                }
+                return;
+            }
+            if (!modelId.equals(lastLoggedFirstPersonModel)) {
+                var armModel = modelAssembly.getAnimationBundle().getArmModel();
+                lastLoggedFirstPersonModel = modelId;
+                YesSteveModel.LOGGER.info("[YSM] First-person model flags for {}: customLimbs={}, leftHand={}, rightHand={}", modelId, armModel.hasCustomLimbs, armModel.hasCustomLeftHand, armModel.hasCustomRightHand);
+            }
+            CustomPlayerRenderer instance = RendererManager.getPlayerRenderer();
+            SpecialPlayerRenderEvent textureEvent = new SpecialPlayerRenderEvent(player, cap, modelId);
+            EventResult result = SpecialPlayerRenderEvent.post(textureEvent);
+            if (result.isFalse()) {
+                return;
+            }
+            Identifier resourceLocationB_ = textureEvent.getTextureLocation() == null ? cap.getTextureLocation() : textureEvent.getTextureLocation();
+            int textureIndex = textureEvent.getTextureLocation() == null ? cap.getTextureIndex() : 0;
+            VertexConsumer buffer = multiBufferSource.getBuffer(CustomEntityTranslucentRenderType.get(resourceLocationB_));
+            if (instance != null) {
+                poseStack.pushPose();
+                ModelPreviewRenderer.setFirstPersonHandMode(true);
+                try {
+                    if (Minecraft.getInstance().options.bobView().get()) {
+                        applyHandTransform(poseStack, partialTick, player);
+                    }
+                    poseStack.translate(0.0d, -1.5d, 0.0d);
+                    NativeModelRenderer.renderMesh(buffer, poseStack.last(), modelAssembly.getAnimationBundle().getArmModel(), modelAssembly.getAnimationBundle().getArmModel().getBoneTransformData(), null, textureIndex, 3, packedLight, OverlayTexture.NO_OVERLAY, 1.0f, 1.0f, 1.0f, 1.0f, resourceLocationB_);
+                    rendered[0] = true;
+                } finally {
+                    ModelPreviewRenderer.setFirstPersonHandMode(false);
+                    poseStack.popPose();
+                }
+            }
+        });
+        return rendered[0];
+    }
+
+    private static void applyHandTransform(PoseStack poseStack, float partialTick, Player player) {
+        AbstractClientPlayer ap = (AbstractClientPlayer) player;
+        float walkPhase = ap.avatarState().getBackwardsInterpolatedWalkDistance(partialTick);
+        float fLerp = ap.avatarState().getInterpolatedBob(partialTick);
+        poseStack.translate((-Mth.sin(walkPhase * 3.1415927f)) * fLerp * 0.5f, Math.abs(Mth.cos(walkPhase * 3.1415927f) * fLerp), 0.0d);
+        rip.ysm.compat.mc.Poses.rotate(poseStack, Axis.ZN.rotationDegrees(Mth.sin(walkPhase * 3.1415927f) * fLerp * 3.0f));
+        rip.ysm.compat.mc.Poses.rotate(poseStack, Axis.XN.rotationDegrees(Math.abs(Mth.cos((walkPhase * 3.1415927f) - 0.2f) * fLerp) * 5.0f));
+    }
+}

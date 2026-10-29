@@ -1,0 +1,160 @@
+buildscript {
+    repositories {
+        maven { url "https://maven.fabricmc.net/" }
+        maven { url "https://maven.architectury.dev/" }
+        maven { url "https://maven.minecraftforge.net/" }
+        gradlePluginPortal()
+        mavenCentral()
+    }
+    dependencies {
+        classpath files('E:/开发项目/瑶光/1/architectury-api-1.21.11/gradle/architectury-loom-1.14.10001.jar')
+        classpath 'dev.architectury:architectury-loom:1.14.473'
+    }
+}
+
+plugins {
+    id 'architectury-plugin' version '3.5-SNAPSHOT'
+    id 'com.gradleup.shadow' version '9.2.2' apply false
+}
+
+def mcTarget = (findProperty('mc_target') ?: '26.3').toString()
+if (mcTarget != '26.3' && mcTarget != '26.1.2') {
+    throw new GradleException("mc_target must be 26.3 or 26.1.2, was ${mcTarget}")
+}
+ext.mc_target = mcTarget
+if (mcTarget == '26.1.2') {
+    ext.minecraft_version = '26.1.2'
+    ext.fabric_loader_version = '0.19.2'
+    ext.fabric_api_version = '0.149.0+26.1.2'
+    ext.architectury_api_version = '19.0.2'
+}
+
+architectury {
+    minecraft = project.minecraft_version
+}
+
+allprojects {
+    group = rootProject.maven_group
+    version = rootProject.mod_version
+}
+
+subprojects {
+    if (rootProject.ext.mc_target == '26.1.2') {
+        apply plugin: 'dev.architectury.loom-no-remap'
+    } else {
+        apply plugin: 'dev.architectury.loom'
+    }
+    apply plugin: 'architectury-plugin'
+    apply plugin: 'maven-publish'
+
+    // Worker argfiles break when the build directory contains non-ASCII characters.
+    def buildRoot = rootProject.ext.mc_target == '26.1.2' ? 'C:/gbuild/openysm-mc261' : 'C:/gbuild/openysm'
+    layout.buildDirectory = file("${buildRoot}/${project.name}")
+
+    def overlayDir = project.file(rootProject.ext.mc_target == '26.1.2' ? 'src/mc261/java' : 'src/mc263/java')
+    if (overlayDir.isDirectory()) {
+        sourceSets.main.java.srcDir overlayDir
+    }
+
+    base {
+        // Set up a suffixed format for the mod jar names, e.g. `example-fabric`.
+        archivesName = "$rootProject.archives_name-$project.name"
+    }
+
+    repositories {
+        if (rootProject.ext.mc_target != '26.1.2') {
+            exclusiveContent {
+                forRepository {
+                    maven { url = uri('C:/gbuild/openysm-maven') }
+                }
+                filter {
+                    includeModule('net.fabricmc', 'intermediary')
+                }
+            }
+        }
+        flatDir {
+            dirs rootProject.file('libs')
+            dirs file('E:/开发项目/瑶光/1/OpenYSM-Updated-main')
+        }
+        maven {
+            name = "Modrinth"
+            url = "https://api.modrinth.com/maven"
+            content {
+                includeGroup "maven.modrinth"
+            }
+        }
+        maven {
+            name = "Architectury"
+            url = "https://maven.architectury.dev/"
+            content {
+                includeGroup "dev.architectury"
+            }
+        }
+        maven {
+            name = "JitPack"
+            url = "https://jitpack.io"
+            content {
+                includeGroup "com.github.OpenYSM"
+                includeGroup "com.github.TartaricAlkaline"
+            }
+        }
+        maven {
+            name = "Sponge"
+            url = "https://repo.spongepowered.org/repository/maven-public/"
+            content {
+                includeGroup "org.spongepowered"
+            }
+        }
+        maven {
+            name = "Ladysnake"
+            url = "https://maven.ladysnake.org/releases"
+        }
+    }
+
+    dependencies {
+        minecraft "com.mojang:minecraft:$rootProject.minecraft_version"
+        if (rootProject.ext.mc_target != '26.1.2') {
+            mappings files('C:/gbuild/openysm-maven/identity-mappings-26.3.jar')
+        }
+    }
+
+    java {
+        // Loom will automatically attach sourcesJar to a RemapSourcesJar task and to the "build" task
+        // if it is present.
+        // If you remove this line, sources will not be generated.
+        withSourcesJar()
+
+        sourceCompatibility = JavaVersion.VERSION_25
+        targetCompatibility = JavaVersion.VERSION_25
+    }
+
+    tasks.withType(JavaCompile).configureEach {
+        it.options.release = 25
+        it.options.compilerArgs.addAll([
+                '-Xlint:none',
+                '-Xlint:-deprecation',
+                '-Xlint:-removal',
+                '-Xlint:-unchecked',
+                '-nowarn',
+                '-Xmaxerrs', '5000'
+        ])
+    }
+
+    // Configure Maven publishing.
+    publishing {
+        publications {
+            mavenJava(MavenPublication) {
+                artifactId = base.archivesName.get()
+                from components.java
+            }
+        }
+
+        // See https://docs.gradle.org/current/userguide/publishing_maven.html for information on how to set up publishing.
+        repositories {
+            // Add repositories to publish to here.
+            // Notice: This block does NOT have the same function as the block in the top level.
+            // The repositories here will be used for publishing your artifact, not for
+            // retrieving dependencies.
+        }
+    }
+}

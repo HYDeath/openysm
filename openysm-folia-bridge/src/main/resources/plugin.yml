@@ -1,0 +1,32 @@
+name: OpenYSMFoliaBridge
+version: 2.0.0
+main: rip.ysm.folia.OpenYSMFoliaBridgePlugin
+api-version: '1.21'
+folia-supported: true
+description: Folia bridge for OpenYSM model and player action synchronization.
+author: OpenYSM
+commands:
+  openysm:
+    description: OpenYSM bridge administration command.
+    usage: /openysm <reload|status>
+    aliases: [ysmbridge, openysmbridge, oysm]
+permissions:
+  openysm.*:
+    description: Allows all OpenYSM bridge features.
+    default: op
+    children:
+      openysm.admin: true
+      openysm.localmodel: true
+      openysm.auth.*: true
+  openysm.admin:
+    description: Allows reloading the OpenYSM bridge and checking client status.
+    default: op
+  openysm.localmodel:
+    description: Allows using client-local models that are not in the server index.
+    default: op
+  openysm.auth.*:
+    description: Allows using all models from the auth folder.
+    default: op
+  openysm.auth.folder.*:
+    description: Allows using all player/folder-scoped auth model folders.
+    default: op
