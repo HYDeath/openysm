@@ -84,6 +84,12 @@ public class NpcEditorScreen extends Screen {
     private final List<Draft> drafts = new ArrayList<>();
     /** 模型库快照，进界面时取一次；模型加载是异步的，翻页时不再反复重排。 */
     private final List<String> modelIds = new ArrayList<>();
+    /**
+     * 当前聚焦 NPC 所用模型自带动画名。切 NPC 或切模型时重算——动画名属于模型包，NPC 自己没有列表。
+     */
+    private final List<String> animationIds = new ArrayList<>();
+    /** 上一次据此计算动画列表的模型 id，避免每帧重算。 */
+    private String animationSourceModel = "\u0000";
 
     private Tab tab = Tab.MODEL;
     private int scroll;
@@ -245,8 +251,31 @@ public class NpcEditorScreen extends Screen {
 
         switch (tab) {
             case MODEL -> renderNpcList(g, left, listTop, right, visibleRows, mouseX, mouseY, true);
-            case ACTION -> renderNpcList(g, left, listTop, right, visibleRows, mouseX, mouseY, false);
-            case GROUP -> renderNpcList(g, left, listTop, right, visibleRows, mouseX, mouseY, false);
+            case ACTION -> {
+                ensureAnimationList();
+                renderNpcList(g, left, listTop, right, visibleRows, mouseX, mouseY, false);
+            }
+            case GROUP -> {
+                ensureAnimationList();
+                renderNpcList(g, left, listTop, right, visibleRows, mouseX, mouseY, false);
+            }
+        }
+
+        // 动作页签的右侧栏放的是动画名，提示放在列表下方，避免和 NPC 行抢位。
+        if (tab == Tab.ACTION) {
+            String hint;
+            if (focused() == null) {
+                hint = "左侧选中一个 NPC，右侧会列出它所用模型自带的动画";
+            } else if (focused().modelId.isBlank()) {
+                hint = "该 NPC 还没有 YSM 模型；先到「模型」页签选一个";
+            } else if (focusedModelPending()) {
+                hint = "模型 " + focused().modelId + " 仍在加载，动画列表稍后出现";
+            } else if (animationIds.isEmpty()) {
+                hint = "模型 " + focused().modelId + " 没有可用的动画";
+            } else {
+                hint = "右侧 " + animationIds.size() + " 个动画，点击即设为该 NPC 的常驻动作";
+            }
+            g.text(this.font, Component.literal(hint), left + 8, listBottom - 12, 0xFFAAAAAA, false);
         }
 
         // 底部当前选中项的详情
@@ -267,14 +296,35 @@ public class NpcEditorScreen extends Screen {
     }
 
     private int rowCount() {
-        return tab == Tab.MODEL ? Math.max(drafts.size(), modelIds.size()) : drafts.size();
+        return Math.max(drafts.size(), rightColumnSize());
+    }
+
+    /** 右侧栏条目数。模型页签是模型库，动作与群组页签是动画名（另加一行「清除动作」）。 */
+    private int rightColumnSize() {
+        return switch (tab) {
+            case MODEL -> modelIds.size();
+            case ACTION, GROUP -> animationIds.size() + (animationIds.isEmpty() ? 0 : 1);
+        };
+    }
+
+    /** 右侧栏第 {@code index} 行的文字；越界返回 null。 */
+    @Nullable
+    private String rightColumnLabel(int index) {
+        if (tab == Tab.MODEL) {
+            return index < modelIds.size() ? modelIds.get(index) : null;
+        }
+        if (animationIds.isEmpty() || index >= animationIds.size() + 1) {
+            return null;
+        }
+        // 第 0 行固定是「清除」，这样管理员永远有办法把动作去掉，而不是只能换成别的。
+        return index == 0 ? "（清除动作）" : animationIds.get(index - 1);
     }
 
     /**
-     * 模型页签左列是 NPC、右列是模型库。用一列混合绘制比再开一个面板区域简单，也让滚动只有一个偏移量。
+     * 左右两栏共用一个滚动偏移。用一列混合绘制比再开一个面板区域简单，也让滚动只有一个状态。
      */
     private void renderNpcList(GuiGraphicsExtractor g, int left, int listTop, int right,
-                               int visibleRows, int mouseX, int mouseY, boolean withModels) {
+                               int visibleRows, int mouseX, int mouseY, boolean unusedLegacyFlag) {
         int split = left + (right - left) * 55 / 100;
         for (int row = 0; row < visibleRows; row++) {
             int index = scroll + row;
@@ -292,20 +342,24 @@ public class NpcEditorScreen extends Screen {
                 int color = draft.isDirty() ? 0xFFEEEE88 : 0xFFDDDDDD;
                 g.text(this.font, Component.literal(draft.name), left + 8, y + 6, color, false);
             }
-            if (withModels) {
-                int modelIndex = scroll + row;
-                if (modelIndex < modelIds.size()) {
-                    boolean hovered = mouseY >= y && mouseY < y + ROW_HEIGHT && mouseX >= split;
-                    int bg = hovered ? 0xFF333333 : 0x00000000;
-                    if (bg != 0) {
-                        g.fill(split, y, right, y + ROW_HEIGHT, bg);
-                    }
-                    String id = modelIds.get(modelIndex);
-                    Draft focused = focused();
-                    boolean inUse = focused != null && id.equals(focused.modelId);
-                    g.text(this.font, Component.literal(id), split + 8, y + 6,
-                            inUse ? 0xFF88CC88 : 0xFFCCCCCC, false);
+            String label = rightColumnLabel(index);
+            if (label != null) {
+                boolean hovered = mouseY >= y && mouseY < y + ROW_HEIGHT && mouseX >= split;
+                int bg = hovered ? 0xFF333333 : 0x00000000;
+                if (bg != 0) {
+                    g.fill(split, y, right, y + ROW_HEIGHT, bg);
                 }
+                Draft focused = focused();
+                boolean inUse;
+                if (tab == Tab.MODEL) {
+                    inUse = focused != null && label.equals(focused.modelId);
+                } else if (index == 0) {
+                    inUse = focused != null && focused.action.isBlank();
+                } else {
+                    inUse = focused != null && label.equals(focused.action);
+                }
+                g.text(this.font, Component.literal(label), split + 8, y + 6,
+                        inUse ? 0xFF88CC88 : 0xFFCCCCCC, false);
             }
         }
         g.fill(split, listTop, split + 1, listTop + visibleRows * ROW_HEIGHT, 0xFF555555);
@@ -314,6 +368,45 @@ public class NpcEditorScreen extends Screen {
     @Nullable
     private Draft focused() {
         return focusedIndex >= 0 && focusedIndex < drafts.size() ? drafts.get(focusedIndex) : null;
+    }
+
+    /**
+     * 右侧栏在「动作」页签下显示的是该 NPC 所挂模型自带的动画名。动画列表来自模型包
+     * （{@code PlayerModelBundle.getMainAnimations()}），所以必须先有模型才能列。
+     *
+     * <p>模型可能是异步加载的：{@code getModelContext} 在没有装配时返回空。这种情况下返回空列表，
+     * 由 {@link #ensureAnimationList()} 在后续帧重试，而不是把「模型没加载」误报成「这个模型没有动画」。</p>
+     */
+    private void ensureAnimationList() {
+        Draft target = focused();
+        String source = target == null ? "" : target.modelId;
+        if (source.equals(this.animationSourceModel)) {
+            return;
+        }
+        this.animationSourceModel = source;
+        this.animationIds.clear();
+        if (source.isBlank()) {
+            return;
+        }
+        ClientModelManager.getModelContext(source).ifPresent(assembly -> {
+            var animations = assembly.getAnimationBundle().getMainAnimations();
+            if (animations == null) {
+                return;
+            }
+            for (String name : animations.keySet()) {
+                if (name != null && !name.isBlank()) {
+                    animationIds.add(name);
+                }
+            }
+            animationIds.sort(String.CASE_INSENSITIVE_ORDER);
+        });
+    }
+
+    /** 该模型是否还等着加载；用于给管理员一条「正在加载」而不是「没有动画」的提示。 */
+    private boolean focusedModelPending() {
+        Draft target = focused();
+        return target != null && !target.modelId.isBlank()
+                && ClientModelManager.getModelContext(target.modelId).isEmpty();
     }
 
     // =====================================================================================
@@ -364,19 +457,59 @@ public class NpcEditorScreen extends Screen {
             }
             return true;
         }
-        if (tab == Tab.MODEL && index < modelIds.size()) {
-            Draft target = focused();
-            if (target == null) {
-                status = "先在左侧选中一个 NPC";
-                statusColor = 0xFFDD8888;
-                return true;
+
+        // 右侧栏：模型页签是模型库，动作/群组页签是动画名（第 0 行是「清除动作」）。
+        Draft target = focused();
+        if (target == null) {
+            status = "先在左侧选中一个 NPC";
+            statusColor = 0xFFDD8888;
+            return true;
+        }
+        if (tab == Tab.MODEL) {
+            if (index >= modelIds.size()) {
+                return false;
             }
             target.modelId = modelIds.get(index);
+            // 换了模型，之前的动作名多半已经不存在；清掉，避免保存一个模型里没有的动画。
+            target.action = "";
+            animationSourceModel = "\u0000";
             status = "已选择 " + target.modelId + "（按保存生效）";
             statusColor = 0xFFEEEE88;
             return true;
         }
-        return false;
+        String label = rightColumnLabel(index);
+        if (label == null) {
+            return false;
+        }
+        String newAction = index == 0 ? "" : label;
+        if (tab == Tab.GROUP) {
+            // 群组：套用到所有勾选的 NPC，一次点完整个舞蹈队。
+            int applied = 0;
+            for (Draft draft : drafts) {
+                if (!draft.selected) {
+                    continue;
+                }
+                draft.action = newAction;
+                draft.modelId = target.modelId;
+                draft.textureId = target.textureId;
+                applied++;
+            }
+            if (applied == 0) {
+                status = "先在左侧勾选要一起动作的 NPC（可多选）";
+                statusColor = 0xFFDD8888;
+            } else {
+                status = "已对 " + applied + " 个 NPC 套用"
+                        + (newAction.isEmpty() ? "「清除动作」" : "动作 " + newAction) + "（按保存生效）";
+                statusColor = 0xFFEEEE88;
+            }
+            return true;
+        }
+        target.action = newAction;
+        status = newAction.isEmpty()
+                ? "已清除该 NPC 的动作（按保存生效）"
+                : "已选择动作 " + newAction + "（按保存生效）";
+        statusColor = 0xFFEEEE88;
+        return true;
     }
 
     @Override
@@ -389,14 +522,23 @@ public class NpcEditorScreen extends Screen {
         return true;
     }
 
-    /** 动作页签里，键盘上/下切换 NPC，回车把当前模型的第一个动作套上去。 */
+    /**
+     * Enter / 小键盘 Enter：在动作与群组页签里，把右侧当前高亮之外最常用的操作交给键盘——
+     * 对已勾选的 NPC 应用「清除动作」。鼠标仍是主要入口，这里只是给批量操作留一个快捷键。
+     */
     @Override
     public boolean keyPressed(net.minecraft.client.input.KeyEvent event) {
         if (event.key() == 257 || event.key() == 335) { // Enter / numpad enter
-            Draft target = focused();
-            if (target != null && tab == Tab.ACTION) {
-                status = "动作名请通过 /ysm npc action 设定（模型自带动作列表随时间变化）";
-                statusColor = 0xFFAAAAAA;
+            if (tab == Tab.ACTION || tab == Tab.GROUP) {
+                Draft target = focused();
+                if (target == null) {
+                    status = "先在左侧选中一个 NPC";
+                    statusColor = 0xFFDD8888;
+                    return true;
+                }
+                target.action = "";
+                status = "已清除该 NPC 的动作（按保存生效）";
+                statusColor = 0xFFEEEE88;
             }
             return true;
         }

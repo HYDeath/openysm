@@ -526,9 +526,28 @@ public final class OpenYSMVelocityBridge {
         }
         sendYsm(viewer, YsmWire.wrap(buildSetModelPacketWithoutAnimation(entityId, modelId, textureId)));
         // The action rides in its own player-state packet, sent after the model so the client already has
-        // the assembly when it resolves the animation name.
-        if (actionName != null && !actionName.isBlank()) {
-            sendYsm(viewer, YsmWire.wrap(buildPlayerAnimationState(entityId, actionName)));
+        // the assembly when it resolves the animation name. An empty key is meaningful: it clears the
+        // action, which is how an admin removes an idle animation from an NPC.
+        sendYsm(viewer, YsmWire.wrap(buildPlayerAnimationState(entityId, actionName == null ? "" : actionName)));
+    }
+
+    /**
+     * Re-sends an NPC's appearance to everyone on its backend after an admin edit, so the change is
+     * visible immediately rather than only when a viewer happens to re-track the NPC.
+     *
+     * <p>Only a real change is pushed: the companion re-announces every NPC on start and on each list
+     * request, and echoing those to every player would be a packet storm on a busy server.</p>
+     */
+    private void pushNpcUpdate(RegisteredServer server, NpcState previous, NpcState current) {
+        if (current == null) {
+            return;
+        }
+        if (previous != null && previous.sameAppearance(current)) {
+            return;
+        }
+        for (Player viewer : server.getPlayersConnected()) {
+            // sendYsm already filters clients that never completed the YSM handshake.
+            sendNpcModelTo(viewer, current.entityId, current.modelId, current.textureId, current.actionName);
         }
     }
 
@@ -996,10 +1015,14 @@ public final class OpenYSMVelocityBridge {
                 if (entityId < 0 || modelId == null || modelId.isBlank()) {
                     return;
                 }
-                npcStates.put(npcKey(server, entityId),
+                String key = npcKey(server, entityId);
+                NpcState previous = npcStates.put(key,
                         new NpcState(entityId, npcName == null ? "" : npcName, modelId,
                                 textureId == null ? "" : textureId,
                                 actionName == null ? "" : actionName));
+                // 管理员刚改过：已经看得见这个 NPC 的玩家必须立刻换装/换动作，否则要等他们
+                // 走远再回来才会正确。
+                pushNpcUpdate(server, previous, npcStates.get(key));
             }
             case BridgeProtocol.M2P_NPC_CLEAR -> {
                 int entityId = YsmWire.readVarInt(data, offset);
@@ -2658,6 +2681,14 @@ public final class OpenYSMVelocityBridge {
             this.modelId = modelId;
             this.textureId = textureId;
             this.actionName = actionName;
+        }
+
+        /** Whether re-sending this NPC would actually change what a viewer sees. */
+        private boolean sameAppearance(NpcState other) {
+            return other != null
+                    && java.util.Objects.equals(modelId, other.modelId)
+                    && java.util.Objects.equals(textureId, other.textureId)
+                    && java.util.Objects.equals(actionName, other.actionName);
         }
     }
 
