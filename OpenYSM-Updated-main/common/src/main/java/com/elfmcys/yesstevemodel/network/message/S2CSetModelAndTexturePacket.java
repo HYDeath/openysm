@@ -63,6 +63,13 @@ public class S2CSetModelAndTexturePacket {
 
         Optional<PlayerCapability> capability = PlayerCapability.get(entity);
         CLIENT_MODEL_STATE_CACHE.put(entity.getUUID(), other);
+        // 诊断：FancyNpcs 的 NPC 是包级假 ServerPlayer，能走到这里就说明整条玩家渲染链路对它成立。
+        // 没有这行日志就意味着模型包根本没到，或实体还没进客户端世界。
+        if (Boolean.getBoolean("ysm.debug.npc")) {
+            com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.info(
+                    "[YSM][npc] model packet applied: entity={} uuid={} model={} texture={} capability={}",
+                    entity.getId(), entity.getUUID(), other.modelId, other.textureId, capability.isPresent());
+        }
         capability.ifPresent(cap -> applyToCapability(entity, cap, other, false));
     }
 

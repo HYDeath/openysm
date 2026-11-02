@@ -183,6 +183,8 @@ final class NpcBridge implements Listener {
             if (model == null || !model.usesYsm() || model.entityId() < 0) {
                 return;
             }
+            logger.info("[OpenYSM] NPC '" + model.name() + "' (entity " + model.entityId()
+                    + ") shown to " + player.getName() + " with model " + model.modelId());
             plugin.onNpcShownTo(player, model);
         } catch (ReflectiveOperationException | RuntimeException e) {
             // 一个坏 NPC 不该让整个事件链炸掉。

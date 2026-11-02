@@ -1180,7 +1180,32 @@ public final class OpenYSMVelocityBridge {
         ensureModelState(player);
         sendOwnState(player, full);
         replayKnownModelsTo(player);
+        replayNpcModelsTo(player);
         broadcastFullState(player, full);
+    }
+
+    /**
+     * Re-sends every NPC model on this player's backend to them.
+     *
+     * <p>Needed because an NPC's model is normally pushed when the companion reports the NPC as newly
+     * visible, and that can happen while this player's YSM handshake is still pending — {@link #sendYsm}
+     * drops packets for those clients, so the NPC would stay invisible until the viewer re-tracked it.
+     * The announce runs exactly once per connection after the handshake, which is the right moment.</p>
+     */
+    private void replayNpcModelsTo(Player player) {
+        Optional<ServerConnection> conn = player.getCurrentServer();
+        if (conn.isEmpty()) {
+            return;
+        }
+        RegisteredServer server = conn.get().getServer();
+        String prefix = serverKey(server) + '#';
+        for (Map.Entry<String, NpcState> entry : npcStates.entrySet()) {
+            if (!entry.getKey().startsWith(prefix)) {
+                continue;
+            }
+            NpcState npc = entry.getValue();
+            sendNpcModelTo(player, npc.entityId, npc.modelId, npc.textureId, npc.actionName);
+        }
     }
 
     /**
