@@ -1,7 +1,11 @@
 name: OpenYSMCompanion
-version: 1.0.0
+version: 1.1.0
 main: rip.ysm.companion.OpenYSMCompanion
 api-version: '1.21'
 folia-supported: true
-description: Backend companion for the OpenYSM Velocity bridge (reports entity ids and forwards projectile/vehicle events).
+description: Backend companion for the OpenYSM Velocity bridge (player/NPC entity ids, projectile/vehicle events, FancyNpcs YSM models and Chinese language deployment).
 author: OpenYSM
+# FancyNpcs 必须先启用：本插件要在它的 NPC 加载之前注册 ysm_model 属性，
+# 否则 npcs.yml 里保存的模型会被当成未知属性丢弃。
+softdepend:
+  - FancyNpcs

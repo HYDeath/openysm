@@ -46,6 +46,20 @@ final class BridgeProtocol {
     static final int S2C_JOIN_ANIMATION_FOLLOW = 25;
     static final int C2S_PLAY_ANIMATION_BY_NAME = 26;
     static final int C2S_REQUEST_MODEL_RESYNC = 27;
+    /**
+     * Admin NPC editor request. One id carries both operations; the payload's first varint is the op:
+     * 0 = request the NPC list (no other fields), 1 = edit one NPC (then utf npcName, modelId,
+     * textureId, actionName). An empty modelId clears the YSM model, an empty actionName clears the
+     * action. The proxy forwards it to the backend companion, which is the only side that reaches
+     * FancyNpcs.
+     *
+     * <p>One id, not two: the client binds a discriminator per packet class, so two ids for the same
+     * class would collapse into the last one registered and the list request would go out as an edit.
+     * Must stay in step with {@code NetworkHandler.register(29, C2SNpcEditorPacket...)}.</p>
+     */
+    static final int C2S_NPC_EDITOR = 29;
+    /** Admin NPC editor: the NPC list. payload: varint count, then per NPC: utf name utf modelId utf textureId utf actionName varint entityId. */
+    static final int S2C_NPC_LIST = 30;
     static final int S2C_VERSION_CHECK = 51;
     static final int C2S_VERSION_CHECK = 52;
 
@@ -77,12 +91,45 @@ final class BridgeProtocol {
      * payload: uuid(16B).
      */
     static final int M2P_CLEAR_FORCE = 8;
+    /**
+     * A FancyNpcs NPC now carries a YSM model. The proxy remembers the mapping so it can push the model
+     * to every viewer that later sees the NPC. payload: entityId(varint) utf npcName utf modelId utf textureId.
+     * An empty modelId clears the mapping (same meaning as {@link #M2P_NPC_CLEAR}).
+     */
+    static final int M2P_NPC_STATE = 9;
+    /** An NPC no longer uses a YSM model. payload: entityId(varint). */
+    static final int M2P_NPC_CLEAR = 10;
+    /**
+     * One viewer is about to receive this NPC. FancyNpcs spawns NPCs per viewer but the NPC never enters
+     * the world, so this replaces the player-to-player tracking event for NPCs.
+     * payload: viewerUuid(16B) entityId(varint) utf modelId utf textureId.
+     */
+    static final int M2P_NPC_VIEW = 11;
 
     // Proxy -> Backend
     /** Ask the companion to (re)report entity ids for all online players. payload: none. */
     static final int P2M_REQUEST_ENTITY_IDS = 1;
     /** Ask the companion to perform a real server-side arm swing for a player. payload: uuid(16B) hand(varint). */
     static final int P2M_DO_SWING = 2;
+    /** Ask the companion to (re)report every NPC that currently uses a YSM model. payload: none. */
+    static final int P2M_REQUEST_NPCS = 3;
+    /** Ask the companion to send the full NPC list for the editor. payload: uuid(16B) requestId(varint). */
+    static final int P2M_NPC_LIST_REQUEST = 4;
+    /**
+     * Apply an editor change to one NPC. payload: uuid(16B) requestId(varint) utf npcName utf modelId
+     * utf textureId utf actionName.
+     */
+    static final int P2M_NPC_EDIT = 5;
+    /** Companion answer to {@link #P2M_NPC_LIST_REQUEST}. payload: requestId(varint) varint count, then per NPC: utf name utf modelId utf textureId utf actionName varint entityId. */
+    static final int M2P_NPC_LIST = 12;
+    /** Companion answer to {@link #P2M_NPC_EDIT}. payload: requestId(varint) boolean ok utf message. */
+    static final int M2P_NPC_EDIT_RESULT = 13;
 
-    static final int COMPANION_PROTO_VERSION = 1;
+    /**
+     * Bumped to 2 when the NPC packets were added. A companion that still says 1 predates them, so the
+     * proxy keeps NPC support off instead of guessing at what the backend can send.
+     */
+    static final int COMPANION_PROTO_VERSION = 2;
+    /** The oldest companion protocol this proxy can work with at all. */
+    static final int COMPANION_MIN_PROTO_VERSION = 1;
 }

@@ -1,0 +1,377 @@
+# ========================================================================
+# 此文件会在插件启动时从 jar 中覆盖到 plugins/FancyNpcs/languages/zh_cn.yml。
+# 直接修改数据目录里的这份文件，重载后会被覆盖。
+# 若要自定义，请复制为其他文件名，修改 language_name，并在 config.yml 里把 language 改成相同的值。
+# ========================================================================
+
+# 与 config.yml 中的 language 对应。
+language_name: zh_cn
+
+# 消息支持 MiniMessage：https://docs.advntr.dev/minimessage/format.html
+messages:
+  # 通用（状态）
+  true: "{successColor}是"
+  enabled: "{successColor}已启用"
+  false: "{errorColor}否"
+  disabled: "{errorColor}已禁用"
+
+  # 通用（装备槽）
+  main_hand: "主手"
+  off_hand: "副手"
+  head: "头部"
+  chest: "胸甲"
+  legs: "护腿"
+  feet: "靴子"
+
+  # 通用（可用性）
+  unknown: "未知"
+  not_available: "不可用"
+
+  # 通用（可见性）
+  always_visible: "始终可见"
+  not_visible: "不可见"
+
+  # 通用（默认值）
+  default: "默认（{value}）"
+
+  # 通用（颜色）
+  color_black: "<dark_gray>黑色"
+  color_dark_blue: "<dark_blue>深蓝色"
+  color_dark_green: "<dark_green>深绿色"
+  color_dark_aqua: "<dark_aqua>深青色"
+  color_dark_red: "<dark_red>深红色"
+  color_dark_purple: "<dark_purple>深紫色"
+  color_gold: "<gold>金色"
+  color_gray: "灰色"
+  color_dark_gray: "<dark_gray>深灰色"
+  color_blue: "<blue>蓝色"
+  color_green: "<green>绿色"
+  color_aqua: "<aqua>青色"
+  color_red: "<red>红色"
+  color_light_purple: "<light_purple>淡紫色"
+  color_yellow: "<yellow>黄色"
+  color_white: "<white>白色"
+
+  # 通用（其他）
+  interaction_on_cooldown: "{errorColor}你目前处于冷却中，还剩 {primaryColor}{time}{errorColor}。"
+  action_missing_permissions: "{errorColor}权限不足，无法执行此动作。"
+  action_missing_item: "{errorColor}你至少需要持有 {amount} 个 {item} 才能执行此动作。"
+  player_npcs_cannot_modify_npc: "{errorColor}你只能修改自己创建的 NPC。"
+  player_npcs_cannot_move_npc: "{errorColor}你只能把 NPC 传送到自己的地皮上。"
+  player_npcs_create_failure_limit_reached: "{errorColor}你已达到 NPC 数量上限。"
+  player_npcs_create_failure_not_owned_plot: "{errorColor}你只能在自己的地皮上创建 NPC。"
+
+  # 通用（以 OP 身份执行玩家指令的警告）
+  player_command_as_op_warning: "{warningColor}<b>注意：</b>{secondaryColor}管理员你好，本服务器有 NPC 使用了 player_command_as_op 动作。它会在执行指令时临时给予玩家 OP 权限，存在安全风险，不应继续使用。请尽快改成 player_command，并确保玩家本身拥有执行该指令所需的权限。player_command_as_op 将在未来版本中移除。"
+  player_command_as_op_warning_affected: "{secondaryColor}受影响的 NPC：{warningColor}{affected_npcs}"
+
+  # 指令（通用回复）
+  command_missing_permissions: "{errorColor}权限不足，无法使用此指令。"
+  command_wrong_usage: "{errorColor}不存在这个子指令。使用 {primaryColor}/npc help{errorColor} 查看可用指令。"
+  command_incomplete_usage: "{errorColor}指令不完整。使用 {primaryColor}/npc help{errorColor} 查看正确写法。"
+  command_player_only: "{errorColor}此指令只能由游戏内玩家执行。"
+  command_invalid_boolean: "{errorColor}参数 {primaryColor}{input}{errorColor} 必须是 {primaryColor}true{errorColor} 或 {primaryColor}false{errorColor}。"
+  command_invalid_number: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效数字。"
+  command_invalid_location: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效坐标。"
+  command_invalid_world: "{errorColor}名为 {primaryColor}{input}{errorColor} 的世界不存在或尚未加载。"
+  command_invalid_glowing_color: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效的发光颜色。"
+  command_invalid_npc_visibility: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效的可见性类型。"
+  command_invalid_list_sort_type: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效的排序方式。"
+  command_invalid_nearby_sort_type: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效的排序方式。"
+  command_invalid_entity_type: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效的实体类型。"
+  command_invalid_action_trigger: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效的动作触发器。"
+  command_invalid_action_type: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效的动作类型。"
+  command_invalid_npc: "{errorColor}NPC {primaryColor}{input}{errorColor} 不存在。"
+  command_invalid_material: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效的物品。"
+  command_invalid_attribute: "{errorColor}指定的值 {primaryColor}{input}{errorColor} 不是有效属性。"
+  command_invalid_attribute_value: "{errorColor}指定的值 {primaryColor}{input}{errorColor} 不能用于此属性。"
+  command_invalid_equipment_slot: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效的装备槽。"
+  command_invalid_interval: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效的时间长度。"
+  command_invalid_enum_generic: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效的 {enum}。"
+  command_unsupported_npc_type: "{errorColor}此 NPC 类型不支持该功能。"
+  command_input_contains_blocked_command: "{errorColor}交互中不允许使用此指令。"
+  command_npc_modification_cancelled: "{errorColor}NPC 修改已被 API 取消。"
+  command_unexpected_exception: "{errorColor}发生了意外错误！请查看控制台了解详情。"
+
+  # 通用语法提示（语法由指令框架生成，可能不易读）
+  command_invalid_syntax_generic: "{errorColor}语法：{primaryColor}/{syntax}"
+
+  # 指令语法
+  command_syntax:
+    fancynpcs: "语法：{primaryColor}/fancynpcs {secondaryColor}(version | reload | save | feature_flags)"
+    npc: "{errorColor}未知指令。使用 {primaryColor}/npc help{errorColor} 查看可用指令。"
+    npc_action: "语法：{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}(add | add_after | add_before | clear | list | move_down | move_up | remove | set)"
+    npc_action_add: "语法：{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}add {secondaryColor}(type) [value]"
+    npc_action_add_after: "语法：{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}add_after {secondaryColor}(index) (type) [value]"
+    npc_action_add_before: "语法：{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}add_before {secondaryColor}(index) (type) [value]"
+    npc_action_remove: "语法：{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}remove {secondaryColor}(number)"
+    npc_action_move_down: "语法：{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}move_down {secondaryColor}(index)"
+    npc_action_move_up: "语法：{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}move_up {secondaryColor}(index)"
+    npc_action_set: "语法：{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}set {secondaryColor}(index) (type) [value]"
+    npc_attribute: "语法：{primaryColor}/npc attribute {secondaryColor}(npc) {primaryColor}(set | list)"
+    npc_attribute_set: "语法：{primaryColor}/npc attribute {secondaryColor}(npc) {primaryColor}set {secondaryColor}(attribute) (value)"
+    npc_center: "语法：{primaryColor}/npc center {secondaryColor}(npc)"
+    npc_collidable: "语法：{primaryColor}/npc collidable {secondaryColor}(npc) (state)"
+    npc_copy: "语法：{primaryColor}/npc copy {secondaryColor}(npc) (new_name)"
+    npc_create: "语法：{primaryColor}/npc create {secondaryColor}(npc) [--type] [--location] [--world]"
+    npc_displayname: "语法：{primaryColor}/npc displayname {secondaryColor}(npc) (name)"
+    npc_equipment: "语法：{primaryColor}/npc equipment {secondaryColor}(npc) {primaryColor}(set | clear | list)"
+    npc_equipment_set: "语法：{primaryColor}/npc equipment {secondaryColor}(npc) {primaryColor}set {secondaryColor}(slot) (@hand | @none | item)"
+    npc_glowing: "语法：{primaryColor}/npc glowing {secondaryColor}(npc) (disabled | color)"
+    npc_info: "语法：{primaryColor}/npc info {secondaryColor}(npc)"
+    npc_interaction_cooldown: "语法：{primaryColor}/npc interaction_cooldown {secondaryColor}(npc) (disabled | time)"
+    npc_scale: "语法：{primaryColor}/npc scale {secondaryColor}(npc) (factor)"
+    npc_list: "语法：{primaryColor}/npc list {secondaryColor}[filters...]"
+    npc_move_here: "语法：{primaryColor}/npc move_here {secondaryColor}(npc)"
+    npc_move_to: "语法：{primaryColor}/npc move_to {secondaryColor}(npc) (x) (y) (z) [world]"
+    npc_nearby: "语法：{primaryColor}/npc nearby {secondaryColor}[filters...]"
+    npc_remove: "语法：{primaryColor}/npc remove {secondaryColor}(npc)"
+    npc_rotate: "语法：{primaryColor}/npc rotate {secondaryColor}(npc) (yaw) (pitch)"
+    npc_show_in_tab: "语法：{primaryColor}/npc show_in_tab {secondaryColor}(npc) (state)"
+    npc_skin: "语法：{primaryColor}/npc skin {secondaryColor}(npc) (@none | @mirror | name | uuid | placeholder | url | file name) [--slim]"
+    npc_teleport: "语法：{primaryColor}/npc teleport {secondaryColor}(npc)"
+    npc_turn_to_player: "语法：{primaryColor}/npc turn_to_player {secondaryColor}(npc) (state)"
+    npc_turn_to_player_distance: "语法：{primaryColor}/npc turn_to_player_distance {secondaryColor}(npc) (distance)"
+    npc_type: "语法：{primaryColor}/npc type {secondaryColor}(npc) (type)"
+    npc_visibility: "语法：{primaryColor}/npc visibility {secondaryColor}(npc) (all | permission_required | manual)"
+    npc_visibility_distance: "语法：{primaryColor}/npc visibility_distance {secondaryColor}(npc) (always_visible | default | not_visible | distance)"
+
+  # 指令（fancynpcs）
+  fancynpcs_reload_success: "{successColor}插件已重新加载。"
+  fancynpcs_save_success: "{successColor}NPC 已保存。"
+  fancynpcs_feature_flags_header: "<dark_gray><st>-------------------</st>   {secondaryColor}功能开关  <dark_gray><st>------------------</st><newline>"
+  fancynpcs_feature_flags_entry: " <#848484>{number}. {primaryColor}{name} <#848484>({id})<dark_gray>: {state}"
+  fancynpcs_feature_flags_footer: "<newline><dark_gray><st>-------------</st>  {secondaryColor}共 {primaryColor}{total_formatted}{secondaryColor} 项  <dark_gray><st>-------------</st>"
+  fancynpcs_test_success: "{successColor}全部 {count} 项测试已通过（由 {player} 于 {time} 运行）。"
+  fancynpcs_test_failure: "{errorColor}部分测试未通过（由 {player} 于 {time} 运行）。"
+  fancynpcs_skin_system_restart_schedulers_success: "{successColor}皮肤调度器已重启。"
+  fancynpcs_skin_system_scheduler_status: "{successColor}状态（{scheduler}）：{status}"
+  fancynpcs_skin_system_clear_queues_success: "{successColor}皮肤生成队列已清空。"
+  fancynpcs_skin_system_clear_cache_success: "{successColor}皮肤缓存已清空。"
+  fancynpcs_skin_system_clear_uuid_cache_success: "{successColor}UUID 缓存已清空。"
+
+  # 指令（npc help）
+  npc_help_page_header: "<dark_gray><st>-------------</st>  {primaryColor}FancyNpcs{secondaryColor} 指令（{primaryColor}{page}{secondaryColor}/{primaryColor}{max_page}{secondaryColor}）  <dark_gray><st>--------------</st><newline>"
+  npc_help_page_footer: "<newline><dark_gray><st>-----------</st>  {secondaryColor}点击{primaryColor}<click:OPEN_URL:https://fancyinnovations.com/docs/minecraft-plugins/fancynpcs/commands/npc>这里</click>{secondaryColor}打开文档  <dark_gray><st>-----------</st>"
+  npc_help_contents:
+    - "<hover:show_text:'{secondaryColor}向列表添加一个新动作。'>{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}add {secondaryColor}(type) [value]"
+    - "<hover:show_text:'{secondaryColor}在指定位置之后添加一个新动作。'>{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}add_after {secondaryColor}(index) (type) [value]"
+    - "<hover:show_text:'{secondaryColor}在指定位置之前添加一个新动作。'>{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}add_before {secondaryColor}(index) (type) [value]"
+    - "<hover:show_text:'{secondaryColor}清空指定触发器的全部动作。'>{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}clear"
+    - "<hover:show_text:'{secondaryColor}列出指定触发器的全部动作。'>{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}list"
+    - "<hover:show_text:'{secondaryColor}把指定序号的动作下移。'>{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}move_down {secondaryColor}(index)"
+    - "<hover:show_text:'{secondaryColor}把指定序号的动作上移。'>{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}move_up {secondaryColor}(index)"
+    - "<hover:show_text:'{secondaryColor}从列表中移除一个动作。'>{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}remove {secondaryColor}(index)"
+    - "<hover:show_text:'{secondaryColor}把指定位置的动作替换为新动作。'>{primaryColor}/npc action {secondaryColor}(npc) (trigger) {primaryColor}set {secondaryColor}(index) (type) [value]"
+    - "<hover:show_text:'{secondaryColor}设置 NPC 的一个属性。'>{primaryColor}/npc attribute {secondaryColor}(npc) {primaryColor}set {secondaryColor}(attribute) (value)"
+    - "<hover:show_text:'{secondaryColor}列出该 NPC 已修改的全部属性。'>{primaryColor}/npc attribute {secondaryColor}(npc) {primaryColor}list"
+    - "<hover:show_text:'{secondaryColor}设置 NPC 是否会与其他实体发生碰撞。'>{primaryColor}/npc collidable {secondaryColor}(npc) [state]"
+    - "<hover:show_text:'{secondaryColor}复制指定 NPC。'>{primaryColor}/npc copy {secondaryColor}(npc) (new_name)"
+    - "<hover:show_text:'{secondaryColor}把 NPC 对齐到当前所在方块的中心。'>{primaryColor}/npc center {secondaryColor}(npc)"
+    - "<hover:show_text:'{secondaryColor}创建一个新 NPC，可用参数自定义。'>{primaryColor}/npc create {secondaryColor}(npc) [--type] [--location] [--world]"
+    - "<hover:show_text:'{secondaryColor}修改 NPC 的显示名。支持 MiniMessage、PlaceholderAPI 和 MiniPlaceholders。'>{primaryColor}/npc displayname {secondaryColor}(npc) (name)"
+    - "<hover:show_text:'{secondaryColor}把装备槽设为手上的物品、空，或指定物品。'>{primaryColor}/npc equipment {secondaryColor}(npc) {primaryColor}set {secondaryColor}(slot) (@hand | @none | item)"
+    - "<hover:show_text:'{secondaryColor}清空该 NPC 的全部装备槽。'>{primaryColor}/npc equipment {secondaryColor}(npc) {primaryColor}clear"
+    - "<hover:show_text:'{secondaryColor}列出该 NPC 的全部装备。'>{primaryColor}/npc equipment {secondaryColor}(npc) {primaryColor}list"
+    - "<hover:show_text:'{secondaryColor}修改 NPC 的发光状态和颜色。'>{primaryColor}/npc glowing {secondaryColor}(npc) (disabled | color)"
+    - "<hover:show_text:'{secondaryColor}显示指定 NPC 的信息。'>{primaryColor}/npc info {secondaryColor}(npc)"
+    - "<hover:show_text:'{secondaryColor}修改 NPC 两次交互之间的冷却时间。'>{primaryColor}/npc interaction_cooldown {secondaryColor}(npc) (disabled | time)"
+    - "<hover:show_text:'{secondaryColor}列出所有世界中的 NPC，可以筛选和排序。'>{primaryColor}/npc list {secondaryColor}[--type] [--sort]"
+    - "<hover:show_text:'{secondaryColor}把指定 NPC 传送到你的位置。'>{primaryColor}/npc move_here {secondaryColor}(npc)"
+    - "<hover:show_text:'{secondaryColor}把 NPC 传送到指定坐标。'>{primaryColor}/npc move_to {secondaryColor}(npc) (x) (y) (z) [world]"
+    - "<hover:show_text:'{secondaryColor}列出你所在世界中的 NPC，可以筛选和排序。'>{primaryColor}/npc nearby {secondaryColor}[--radius] [--type] [--sort]"
+    - "<hover:show_text:'{secondaryColor}删除指定 NPC。'>{primaryColor}/npc remove {secondaryColor}(npc)"
+    - "<hover:show_text:'{secondaryColor}修改 NPC 的朝向（yaw 与 pitch）。'>{primaryColor}/npc rotate {secondaryColor}(npc) (yaw) (pitch)"
+    - "<hover:show_text:'{secondaryColor}修改 NPC 的体型缩放。'>{primaryColor}/npc scale {secondaryColor}(npc) (factor)"
+    - "<hover:show_text:'{secondaryColor}设置 NPC 是否出现在玩家列表中。仅玩家类型的 NPC 有效。<newline><newline>{errorColor}修改后可能需要重新连接服务器才会生效。'>{primaryColor}/npc show_in_tab {secondaryColor}(npc) (state)"
+    - "<hover:show_text:'{secondaryColor}修改 NPC 的皮肤。<newline>{secondaryColor}支持 PlaceholderAPI 和 MiniPlaceholders。<newline><newline>{primaryColor}@none <dark_gray>- {secondaryColor}移除皮肤<newline>{primaryColor}@mirror <dark_gray>- {secondaryColor}镜像玩家自己的皮肤<newline>{primaryColor}(name) <dark_gray>- {secondaryColor}任意玩家名<newline>{primaryColor}(url) <dark_gray>- {secondaryColor}皮肤贴图网址'>{primaryColor}/npc skin {secondaryColor}(npc) (@none | @mirror | name | url) [--slim]"
+    - "<hover:show_text:'{secondaryColor}把你传送到指定 NPC 身边。'>{primaryColor}/npc teleport {secondaryColor}(npc)"
+    - "<hover:show_text:'{secondaryColor}设置 NPC 在一定距离内是否转向玩家。'>{primaryColor}/npc turn_to_player {secondaryColor}(npc) (state)"
+    - "<hover:show_text:'{secondaryColor}修改 NPC 开始转向玩家的距离。'>{primaryColor}/npc turn_to_player_distance {secondaryColor}(npc) (distance)"
+    - "<hover:show_text:'{secondaryColor}修改 NPC 的实体类型。'>{primaryColor}/npc type {secondaryColor}(npc) (type)"
+    - "<hover:show_text:'{secondaryColor}修改 NPC 的可见性模式，决定谁能看到它。'>{primaryColor}/npc visibility {secondaryColor}(npc) (all | permission_required | manual)"
+    - "<hover:show_text:'{secondaryColor}修改 NPC 的可视距离。'>{primaryColor}/npc visibility_distance {secondaryColor}(npc) (default | distance | ...)"
+
+  # 指令（npc action）
+  npc_action_add_success: "已添加动作。当前共有 {primaryColor}{total}{secondaryColor} 个动作。"
+  npc_action_add_before_success: "已添加到动作 {primaryColor}{number}{secondaryColor} 之前。当前共有 {primaryColor}{total}{secondaryColor} 个动作。"
+  npc_action_add_after_success: "已添加到动作 {primaryColor}{number}{secondaryColor} 之后。当前共有 {primaryColor}{total}{secondaryColor} 个动作。"
+  npc_action_add_op_warning: "{warningColor}<b>注意：</b> {secondaryColor}player_command_as_op 动作已被移除，因为它会在执行指令时临时给予玩家 OP 权限，存在安全风险。请改用 player_command，并确保玩家本身拥有执行该指令所需的权限。如果已有 NPC 使用了 player_command_as_op，请尽快改成 player_command。该动作已不再有效。"
+  npc_action_set_success: "动作 {primaryColor}{number}{secondaryColor} 已更新。当前共有 {primaryColor}{total}{secondaryColor} 个动作。"
+  npc_action_set_failure: "{errorColor}动作 {primaryColor}{number}{errorColor} 不存在。"
+  npc_action_move_up_success: "动作 {primaryColor}{number}{secondaryColor} 已上移。"
+  npc_action_move_up_failure: "{errorColor}动作 {primaryColor}{number}{errorColor} 已经在最上方。"
+  npc_action_move_down_success: "动作 {primaryColor}{number}{secondaryColor} 已下移。"
+  npc_action_move_down_failure: "{errorColor}动作 {primaryColor}{number}{errorColor} 已经在最下方。"
+  npc_action_requires_value: "{errorColor}此动作必须填写一个值。"
+  npc_action_remove_success: "动作 {primaryColor}{number}{secondaryColor} 已移除。当前共有 {primaryColor}{total}{secondaryColor} 个动作。"
+  npc_action_remove_failure: "{errorColor}动作 {primaryColor}{number}{errorColor} 不存在。"
+  npc_action_clear_success: "动作已清空。"
+  npc_action_list_header: "<dark_gray><st>---------------------</st>  {secondaryColor}动作  <dark_gray><st>---------------------</st><newline>"
+  npc_action_list_entry: " <#848484>{number}. {primaryColor}{action}<dark_gray>: {secondaryColor}{value}"
+  npc_action_list_footer: "<newline><dark_gray><st>-------------</st>  {secondaryColor}共 {primaryColor}{total}{secondaryColor} 项  <dark_gray><st>-------------</st>"
+  npc_action_list_failure_empty: "{errorColor}列表中没有动作。使用 {primaryColor}/npc action (npc) (trigger) add (action){errorColor} 添加第一个动作。"
+
+  # 指令（npc attribute）
+  npc_attribute_set: "属性 {primaryColor}{attribute}{secondaryColor} 已设置为 {primaryColor}{value}{secondaryColor}。"
+  npc_attribute_set_invalid_for_this_entity_type: "{errorColor}属性 {primaryColor}{input}{errorColor} 不适用于此实体类型。"
+  npc_attribute_list_header: "<dark_gray><st>--------------------</st>  {secondaryColor}属性  <dark_gray><st>--------------------</st><newline>"
+  npc_attribute_list_entry: " <#848484>{attribute}<dark_gray>: {primaryColor}{value}"
+  npc_attribute_list_footer: "<newline><dark_gray><st>---------------------------------------------------</st>"
+  npc_attribute_list_failure_empty: "{errorColor}尚未设置任何属性。使用 {primaryColor}/npc attribute (npc) set (attribute) (value){errorColor} 设置属性。"
+
+  # 指令（npc collidable）
+  npc_collidable_set_true: "NPC {primaryColor}{npc}{secondaryColor} 现在会与其他实体碰撞。"
+  npc_collidable_set_false: "NPC {primaryColor}{npc}{secondaryColor} 现在不会与其他实体碰撞。"
+
+  # 指令（npc copy）
+  npc_copy_success: "NPC {primaryColor}{npc}{secondaryColor} 已复制为 {primaryColor}{new_npc}{secondaryColor}。"
+
+  # 指令（npc create）
+  npc_create_success: "NPC {primaryColor}{npc}{secondaryColor} 已创建。"
+  npc_create_failure_invalid_name: "{errorColor}名称包含非法字符。只允许 [{primaryColor}A-Z{errorColor}、{primaryColor}a-z{errorColor}、{primaryColor}0-9{errorColor}、{primaryColor}_{errorColor}、{primaryColor}-{errorColor}、{primaryColor}/{errorColor}]。"
+  npc_create_failure_already_exists: "{errorColor}NPC {primaryColor}{npc}{errorColor} 已存在。"
+  npc_create_failure_must_specify_world: "{errorColor}从控制台执行时必须指定 {primaryColor}--world{errorColor}。"
+
+  # 指令（npc displayname）
+  npc_displayname_set_name: "NPC {primaryColor}{npc}{secondaryColor} 的显示名现在是 <reset>{name}<reset>{secondaryColor}。"
+  npc_displayname_set_empty: "NPC {primaryColor}{npc}{secondaryColor} 不再显示名称。"
+
+  # 指令（npc equipment）
+  npc_equipment_set_item: "装备槽 {primaryColor}{slot}{secondaryColor} 已设置为 <reset><item>{secondaryColor}。"
+  npc_equipment_set_empty: "装备槽 {primaryColor}{slot}{secondaryColor} 已清空。"
+  npc_equipment_set_failure_invalid_slot: "{errorColor}参数 {primaryColor}{input}{errorColor} 不是有效的装备槽。"
+  npc_equipment_clear_success: "装备已清空。"
+  npc_equipment_list_header: "<dark_gray><st>--------------------</st>  {secondaryColor}装备  <dark_gray><st>--------------------</st><newline>"
+  npc_equipment_list_entry: " <#848484>{slot}<dark_gray>: <reset><item>"
+  npc_equipment_list_footer: "<newline><dark_gray><st>---------------------------------------------------</st>"
+  npc_equipment_list_failure_empty: "{errorColor}尚未设置任何装备。使用 {primaryColor}/npc equipment (npc) set (slot) (@hand | @none | material){errorColor} 设置装备槽。"
+
+  # 指令（npc fix）
+  npc_fix_success: "已尝试修复 NPC {primaryColor}{npc}{secondaryColor}。如果仍有问题，请反馈给我们。"
+
+  # 指令（npc glowing）
+  npc_glowing_set_true: "NPC {primaryColor}{npc}{secondaryColor} 现在会发光。"
+  npc_glowing_set_false: "NPC {primaryColor}{npc}{secondaryColor} 不再发光。"
+  npc_glowing_set_color_success: "NPC {primaryColor}{npc}{secondaryColor} 现在以 {color}{secondaryColor} 发光。"
+  npc_glowing_set_color_failure_invalid_color: "{errorColor}指定的值 {primaryColor}{input}{errorColor} 不是有效颜色。"
+
+  # 指令（npc info）
+  npc_info_general:
+    - ""
+    - "<hover:show_text:'{secondaryColor}NPC 的唯一永久标识。'><#848484>标识</hover>: <hover:show_text:'{secondaryColor}点击把 UUID 复制到剪贴板。'><click:copy_to_clipboard:'{id}'>{primaryColor}{id}</click></hover>"
+    - "<hover:show_text:'{secondaryColor}创建此 NPC 的玩家标识。'>{secondaryColor}创建者</hover>: <hover:show_text:'{secondaryColor}点击把创建者 UUID 复制到剪贴板。'><click:copy_to_clipboard:'{creator_uuid}'>{primaryColor}{creator_uuid_short}{secondaryColor} ({creator_name})</click></hover>"
+    - "<hover:show_text:'{secondaryColor}NPC 的内部名称，用于指令。未设置显示名时也会显示在头顶。'><#848484>名称</hover>: {primaryColor}{name}"
+    - "<hover:show_text:'{secondaryColor}显示在头顶的名称。'>{secondaryColor}显示名</hover>: <reset>{displayname}<reset>"
+    - "<hover:show_text:'{secondaryColor}NPC 的实体类型。'><#848484>类型</hover><dark_gray>: {primaryColor}{type}"
+    - "<hover:show_text:'{secondaryColor}NPC 的当前位置。'>{secondaryColor}位置</hover>: <hover:show_text:'{secondaryColor}点击把坐标复制到剪贴板。'><click:copy_to_clipboard:'{location_x} {location_y} {location_z}'>{primaryColor}{location_x}{secondaryColor}, {primaryColor}{location_y}{secondaryColor}, {primaryColor}{location_z}{secondaryColor}，世界 {primaryColor}{world}</click></hover>"
+    - "<hover:show_text:'{secondaryColor}发光状态。可以是一种{primaryColor}颜色{secondaryColor}，或{errorColor}已禁用{secondaryColor}。'><#848484>发光</hover><dark_gray>: {glow}"
+    - "<hover:show_text:'{secondaryColor}是否转向玩家。可以是 {successColor}是{secondaryColor} 或 {errorColor}否{secondaryColor}。'>{secondaryColor}转向玩家</hover><dark_gray>: {is_turn_to_player}"
+    - "<hover:show_text:'{secondaryColor}是否显示在玩家列表中。可以是 {successColor}是{secondaryColor} 或 {errorColor}否{secondaryColor}。'><#848484>显示在 TAB</hover>: {is_show_in_tab}"
+    - "<hover:show_text:'{secondaryColor}是否可碰撞。可以是 {successColor}是{secondaryColor} 或 {errorColor}否{secondaryColor}。'>{secondaryColor}可碰撞</hover><dark_gray>: {is_collidable}"
+    - "<hover:show_text:'{secondaryColor}是否镜像玩家皮肤。可以是 {successColor}是{secondaryColor} 或 {errorColor}否{secondaryColor}。'><#848484>皮肤镜像</hover><dark_gray>: {primaryColor}{is_skin_mirror}"
+    - "<hover:show_text:'{secondaryColor}两次交互之间的冷却。'>{secondaryColor}交互冷却</hover><dark_gray>: {primaryColor}{interaction_cooldown}"
+    - "<hover:show_text:'{secondaryColor}体型缩放倍数。'><#848484>缩放</hover><dark_gray>: {primaryColor}x{scale}"
+    - "<hover:show_text:'{secondaryColor}NPC 的可视距离。'>{secondaryColor}可视距离</hover><dark_gray>: {primaryColor}{visibility_distance}"
+    - ""
+    - "<hover:show_text:'{secondaryColor}NPC 的装备。<newline>点击 {primaryColor}[点此查看]{secondaryColor} 浏览。'>{secondaryColor}装备</hover><dark_gray>: <click:RUN_COMMAND:'/npc equipment {name} list'>{primaryColor}[点此查看]</click>"
+    - "<hover:show_text:'{secondaryColor}已修改的属性。<newline>点击 {primaryColor}[点此查看]{secondaryColor} 浏览。'><#848484>属性</hover><dark_gray>: <click:RUN_COMMAND:'/npc attribute {name} list'>{primaryColor}[点此查看]</click>"
+    - ""
+    - "<hover:show_text:'{secondaryColor}使用 {primaryColor}/npc action (npc) (trigger){secondaryColor} 这一组指令管理动作。'>{secondaryColor}此 NPC 关联了 {primaryColor}{actions_total}{secondaryColor} 个动作。</hover>"
+    - ""
+    - "{primaryColor}没找到你要的信息？"
+    - "打开聊天栏可以查看全部信息。"
+    - ""
+
+  # 指令（npc interaction_cooldown）
+  npc_interaction_cooldown_set: "交互冷却已设置为 {primaryColor}{time}{secondaryColor}。"
+  npc_interaction_cooldown_disabled: "交互冷却已关闭。"
+
+  # 指令（npc list）
+  npc_list_header: "<dark_gray><st>------------------</st>  {secondaryColor}列表查询结果  <dark_gray><st>------------------</st><newline>"
+  npc_list_entry: " <#848484>{number}. <click:RUN_COMMAND:'/npc info {npc}'><hover:show_text:'{secondaryColor}点击查看详情。'>{primaryColor}{npc}</hover></click> <click:RUN_COMMAND:'/npc teleport {npc}'><hover:show_text:'{secondaryColor}点击传送。'><#848484>({location_x}, {location_y}, {location_z}，世界 {world})"
+  npc_list_footer: "<newline><dark_gray><st>----------</st>  {secondaryColor}显示 {primaryColor}{count_formatted}{secondaryColor} 项，共 {primaryColor}{total_formatted}{secondaryColor} 项  <dark_gray><st>----------</st>"
+  npc_list_failure_sort_requires_player: "{errorColor}此排序方式不能在控制台使用。"
+  npc_list_failure_requires_world_flag: "{errorColor}从控制台执行时必须指定 {primaryColor}--world{errorColor}。"
+
+  # 指令（npc move_here）
+  npc_move_here_success: "NPC {primaryColor}{npc}{secondaryColor} 已移动到你的位置。"
+
+  # 指令（npc move_to）
+  npc_move_to_success: "NPC {primaryColor}{npc}{secondaryColor} 已移动到世界 {primaryColor}{world}{secondaryColor} 的 {primaryColor}{x}{secondaryColor}, {primaryColor}{y}{secondaryColor}, {primaryColor}{z}{secondaryColor}。"
+  npc_move_to_failure_must_specify_world: "{errorColor}从控制台执行时必须指定世界。"
+
+  # 指令（npc nearby）
+  npc_nearby_header: "<dark_gray><st>----------------</st>  {secondaryColor}附近查询结果  <dark_gray><st>-----------------</st><newline>"
+  npc_nearby_entry: " <#848484>{number}. <click:RUN_COMMAND:'/npc info {npc}'><hover:show_text:'{secondaryColor}点击查看详情。'>{primaryColor}{npc}</hover></click> <click:RUN_COMMAND:'/npc teleport {npc}'><hover:show_text:'{secondaryColor}点击传送。'><#848484>（距离 {distance} 格）</hover></click>"
+  npc_nearby_footer: "<newline><dark_gray><st>----------</st>  {secondaryColor}显示 {primaryColor}{count_formatted}{secondaryColor} 项，共 {primaryColor}{total_formatted}{secondaryColor} 项  <dark_gray><st>----------</st>"
+
+  # 指令（npc remove）
+  npc_remove_success: "NPC {primaryColor}{npc}{secondaryColor} 已删除。"
+
+  # 指令（npc rotate）
+  npc_rotate_set_success: "NPC {primaryColor}{npc}{secondaryColor} 的朝向已设为 yaw {primaryColor}{yaw}{secondaryColor}、pitch {primaryColor}{pitch}{secondaryColor}。"
+
+  # 指令（scale）
+  npc_scale_set_success: "NPC {primaryColor}{npc}{secondaryColor} 的缩放已设为 {primaryColor}{scale}{secondaryColor}。"
+
+  # 指令（npc visibility）
+  npc_visibility_set: "NPC {primaryColor}{npc}{secondaryColor} 的可见性已设为 {primaryColor}{visibility}{secondaryColor}。"
+
+  # 指令（npc visibility_distance）
+  npc_visibility_distance_set_value: "NPC {primaryColor}{npc}{secondaryColor} 现在在 {primaryColor}{distance}{secondaryColor} 格内可见。"
+  npc_visibility_distance_set_default: "NPC {primaryColor}{npc}{secondaryColor} 现在使用默认可视距离 {primaryColor}{distance}{secondaryColor}。"
+  npc_visibility_distance_set_not_visible: "NPC {primaryColor}{npc}{secondaryColor} 现在不可见。"
+  npc_visibility_distance_set_always_visible: "NPC {primaryColor}{npc}{secondaryColor} 现在始终可见。"
+
+  # 指令（npc show_in_tab）
+  npc_show_in_tab_set_true: "NPC {primaryColor}{npc}{secondaryColor} 现在会显示在玩家列表中。"
+  npc_show_in_tab_set_false: "NPC {primaryColor}{npc}{secondaryColor} 不再显示在玩家列表中。"
+
+  # 指令（npc skin）
+  npc_skin_set: "NPC {primaryColor}{npc}{secondaryColor} 现在使用皮肤 {primaryColor}{name}{secondaryColor}。"
+  npc_skin_set_mirror: "NPC {primaryColor}{npc}{secondaryColor} 现在会镜像玩家自己的皮肤。"
+  npc_skin_set_none: "NPC {primaryColor}{npc}{secondaryColor} 不再使用任何皮肤。"
+  npc_skin_set_later: "<hover:show_text:'{primaryColor}超过 30 秒仍在加载？<newline>{secondaryColor}请检查控制台是否有错误，并确认填写正确。稍等片刻后再试。'>{secondaryColor}皮肤会在几秒后应用…… <#848484>ℹ</hover>"
+  npc_skin_failure_invalid_url:
+    - "<click:open_url:'https://fancyinnovations.com/docs/minecraft-plugins/fancynpcs/faq#urls-as-skin'><hover:show_text:'{primaryColor}这是什么意思？<newline>{secondaryColor}点击这里了解这条消息。'>{errorColor}无法从指定网址加载皮肤。"
+    - "请确认网址直接指向贴图文件。 <#848484>ℹ</hover></click>"
+  npc_skin_failure_invalid_file:
+    - "{errorColor}无法从指定文件加载皮肤。"
+    - "请确认该路径下的文件存在。"
+  npc_skin_failure_invalid_username:
+    - "{errorColor}无法从指定用户名加载皮肤。"
+    - "请确认该用户名是有效的 Minecraft 账号。"
+  npc_skin_failure_invalid_placeholder:
+    - "<click:open_url:'https://fancyinnovations.com/docs/minecraft-plugins/fancynpcs/faq#placeholders-as-skin'><hover:show_text:'{primaryColor}这是什么意思？<newline>{secondaryColor}点击这里了解这条消息。'>{errorColor}无法从指定占位符加载皮肤。"
+    - "请确认该占位符不需要"
+    - " {secondaryColor}玩家实例也能解析。 <#848484>ℹ</hover>"
+
+  # 指令（npc teleport）
+  npc_teleport_success: "你已传送到 NPC {primaryColor}{npc}{secondaryColor}。"
+  npc_teleport_failure_exception: "{errorColor}传送到 NPC 时出错。请查看控制台。"
+  npc_teleport_failure_world_not_loaded: "{errorColor}传送到 NPC 时出错。目标世界尚未加载。"
+
+  # 指令（npc turn_to_player）
+  npc_turn_to_player_set_true: "NPC {primaryColor}{npc}{secondaryColor} 现在会转向玩家。"
+  npc_turn_to_player_set_false: "NPC {primaryColor}{npc}{secondaryColor} 不再转向玩家。"
+  npc_turn_to_player_distance_set: "NPC {primaryColor}{npc}{secondaryColor} 现在会在 {primaryColor}{distance}{secondaryColor} 格内转向玩家。"
+  npc_turn_to_player_distance_default: "NPC {primaryColor}{npc}{secondaryColor} 现在使用默认距离 {primaryColor}{distance}{secondaryColor} 格。"
+  npc_turn_to_player_distance_invalid: "{errorColor}距离无效。必须是 -1（表示默认）或正数。"
+
+  # 指令（npc type）
+  npc_type_success: "NPC {primaryColor}{npc}{secondaryColor} 的类型已改为 {primaryColor}{type}{secondaryColor}。"
+
+  # 指令（npc turn_to_player_distance）
+  turn_to_player_distance_current: "当前转向距离：{primaryColor}{distance} 格"
+  turn_to_player_distance_updated: "{successColor}转向距离已更新为 {primaryColor}{distance} 格"
+  turn_to_player_distance_failed: "{errorColor}更新转向距离失败。"
+
+  # 指令（npc center）
+  npc_center_success: "NPC {primaryColor}{npc}{secondaryColor} 已对齐到 {primaryColor}{x}{secondaryColor}, {primaryColor}{y}{secondaryColor}, {primaryColor}{z}{secondaryColor}。"
+  npc_center_failure_no_location: "{errorColor}NPC {primaryColor}{npc}{errorColor} 没有有效位置。"
+
+  # 指令（npcconvert）
+  npcconvert_plugin_not_found: "{errorColor}来源插件 {primaryColor}{source_plugin}{errorColor} 不受支持或未找到。"
+  npcconvert_success: "已把 {primaryColor}{converted_count}{secondaryColor} 个 NPC 从 {primaryColor}{source_plugin}{secondaryColor} 转换到 {primaryColor}FancyNpcs{secondaryColor}。"
+  npcconvert_no_npcs_found: "{errorColor}没有找到可从 {primaryColor}{source_plugin}{secondaryColor} 转换的 NPC。"

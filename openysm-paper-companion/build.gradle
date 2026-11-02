@@ -4,15 +4,15 @@ plugins {
 
 java {
     toolchain {
-        // Paper 1.21.8 runs on Java 21. The companion is plain Bukkit API so this also loads on Folia.
-        languageVersion = JavaLanguageVersion.of(21)
+        // Paper 26.3 runs on Java 25, and the NPC integration has to be built against its API.
+        // No FancyNpcs classes are referenced at compile time: NpcBridge reaches them by reflection,
+        // so the jar still loads on a server without FancyNpcs installed.
+        languageVersion = JavaLanguageVersion.of(25)
     }
 }
 
 dependencies {
-    // Compiled against 1.21.6 API (already cached, includes the Folia-compat per-entity scheduler).
-    // The companion only uses basic, stable API, so the resulting jar runs on Paper 1.21.8 and Folia.
-    compileOnly 'io.papermc.paper:paper-api:1.21.6-R0.1-SNAPSHOT'
+    compileOnly 'io.papermc.paper:paper-api:26.3.build.226-stable'
 }
 
 tasks.withType(JavaCompile).configureEach {

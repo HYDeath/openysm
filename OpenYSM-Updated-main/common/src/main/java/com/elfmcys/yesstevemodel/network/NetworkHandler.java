@@ -81,6 +81,10 @@ public final class NetworkHandler {
         YSMChannel.register(25, S2CJoinAnimationFollowPacket.class, S2CJoinAnimationFollowPacket::encode, S2CJoinAnimationFollowPacket::decode, S2CJoinAnimationFollowPacket::handle, PacketDirection.PLAY_TO_CLIENT);
         YSMChannel.register(26, C2SPlayAnimationByNamePacket.class, C2SPlayAnimationByNamePacket::encode, C2SPlayAnimationByNamePacket::decode, C2SPlayAnimationByNamePacket::handle, PacketDirection.PLAY_TO_SERVER);
         YSMChannel.register(27, C2SRequestModelResyncPacket.class, C2SRequestModelResyncPacket::encode, C2SRequestModelResyncPacket::decode, C2SRequestModelResyncPacket::handle, PacketDirection.PLAY_TO_SERVER);
+        // 管理员 NPC 编辑器。请求与编辑共用一个上行包 id，靠包内的 op 字段区分——同一个类只能绑定一个
+        // discriminator（发送端按 Class 反查 id），注册两次会让两种请求都按最后一个 id 发出。
+        YSMChannel.register(29, C2SNpcEditorPacket.class, C2SNpcEditorPacket::encode, C2SNpcEditorPacket::decode, C2SNpcEditorPacket::handle, PacketDirection.PLAY_TO_SERVER);
+        YSMChannel.register(30, S2CNpcEditorPacket.class, S2CNpcEditorPacket::encode, S2CNpcEditorPacket::decode, S2CNpcEditorPacket::handle, PacketDirection.PLAY_TO_CLIENT);
         YSMChannel.register(51, S2CVersionCheckPacket.class, S2CVersionCheckPacket::encode, S2CVersionCheckPacket::decode, S2CVersionCheckPacket::handle, PacketDirection.PLAY_TO_CLIENT);
         YSMChannel.register(52, C2SVersionCheckPacket.class, C2SVersionCheckPacket::encode, C2SVersionCheckPacket::decode, C2SVersionCheckPacket::handle, PacketDirection.PLAY_TO_SERVER);
         YSMChannel.register(70, C2SModelUploadStartPacket.class, C2SModelUploadStartPacket::encode, C2SModelUploadStartPacket::decode, C2SModelUploadStartPacket::handle, PacketDirection.PLAY_TO_SERVER);
