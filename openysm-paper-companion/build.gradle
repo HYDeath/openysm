@@ -5,14 +5,16 @@ plugins {
 java {
     toolchain {
         // Paper 26.3 runs on Java 25, and the NPC integration has to be built against its API.
-        // No FancyNpcs classes are referenced at compile time: NpcBridge reaches them by reflection,
-        // so the jar still loads on a server without FancyNpcs installed.
+        // FancyNpcs API types are compileOnly and loaded only after the optional plugin is detected.
         languageVersion = JavaLanguageVersion.of(25)
     }
 }
 
 dependencies {
     compileOnly 'io.papermc.paper:paper-api:26.3.build.226-stable'
+    // YsmClickAction 必须继承 FancyNpcs 的 NpcAction（抽象类，反射造不出来），所以编译期要它的 API。
+    // 只 compileOnly：jar 里不带 FancyNpcs 的类，服务端没装时这个类不会被加载。
+    compileOnly files('libs/fn-v2-api-2.12.1+380.jar')
 }
 
 tasks.withType(JavaCompile).configureEach {

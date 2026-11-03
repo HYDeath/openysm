@@ -38,6 +38,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import org.apache.commons.lang3.StringUtils;
+import org.jetbrains.annotations.Nullable;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.commons.lang3.tuple.Pair;
 import rip.ysm.api.client.KeyMappingFactory;
@@ -47,6 +48,7 @@ import rip.ysm.gpu.Pie;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 public class ModernAnimationRouletteScreen extends Screen {
 
@@ -73,11 +75,25 @@ public class ModernAnimationRouletteScreen extends Screen {
     private final Map<String, OrderedStringMap<String, String>> textProperties;
     private final AnimatableEntity<?> animatableModel;
     private final ModelAssembly renderContext;
+    /** Optional owner screen and callback for a caller (e.g. NPC editor) that wants the selected name. */
+    @Nullable
+    private final Screen returnScreen;
+    @Nullable
+    private final Consumer<String> selectionCallback;
 
     public ModernAnimationRouletteScreen(String modelId, ModelAssembly modelAssembly, AnimatableEntity<?> animatable) {
+        this(modelId, modelAssembly, animatable, null, null);
+    }
+
+    /** Opens the standard YSM animation wheel as a picker instead of playing on the local player. */
+    public ModernAnimationRouletteScreen(String modelId, ModelAssembly modelAssembly,
+                                         AnimatableEntity<?> animatable, @Nullable Screen returnScreen,
+                                         @Nullable Consumer<String> selectionCallback) {
         super(Component.literal("YSM Roulette"));
         this.renderContext = modelAssembly;
         this.animatableModel = animatable;
+        this.returnScreen = returnScreen;
+        this.selectionCallback = selectionCallback;
         this.textProperties = modelAssembly.getModelData().getModelProperties().getExtraAnimationClassify();
         this.renderGroups = modelAssembly.getModelData().getModelProperties().getExtraAnimationButtons();
         if (!lastModelId.equals(modelId)) {
@@ -394,7 +410,7 @@ public class ModernAnimationRouletteScreen extends Screen {
 
     private void navigateTo(int targetIndex) {
         while (navigationStack.size() > targetIndex + 1) navigationStack.removeLast();
-        rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ModernAnimationRouletteScreen(lastModelId, renderContext, animatableModel));
+        rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ModernAnimationRouletteScreen(lastModelId, renderContext, animatableModel, returnScreen, selectionCallback));
     }
 
     @Override
@@ -429,17 +445,26 @@ public class ModernAnimationRouletteScreen extends Screen {
         String sub = value.substring(1);
         if (textProperties.get(sub) != null) {
             navigationStack.addLast(MutablePair.of(sub, 0));
-            rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ModernAnimationRouletteScreen(lastModelId, renderContext, animatableModel));
+            rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ModernAnimationRouletteScreen(lastModelId, renderContext, animatableModel, returnScreen, selectionCallback));
         }
     }
 
     private void navigateBack() {
         if (navigationStack.size() > 1) {
             navigationStack.removeLast();
-            rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ModernAnimationRouletteScreen(lastModelId, renderContext, animatableModel));
+            rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ModernAnimationRouletteScreen(lastModelId, renderContext, animatableModel, returnScreen, selectionCallback));
             return;
         }
-        rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), null);
+        onClose();
+    }
+
+    @Override
+    public void onClose() {
+        if (selectionCallback != null) {
+            rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), returnScreen);
+        } else {
+            super.onClose();
+        }
     }
 
     private boolean openConfigGroup(String value) {
@@ -451,6 +476,11 @@ public class ModernAnimationRouletteScreen extends Screen {
     }
 
     private void playAnimation(String key) {
+        if (selectionCallback != null) {
+            selectionCallback.accept(key);
+            rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), returnScreen);
+            return;
+        }
         LocalPlayer player = Minecraft.getInstance().player;
         if (NetworkHandler.isClientConnected()) {
             Pair<String, Integer> last = navigationStack.peekLast();

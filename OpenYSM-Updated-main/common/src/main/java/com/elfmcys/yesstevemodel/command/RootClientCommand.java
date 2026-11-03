@@ -6,7 +6,6 @@ import com.elfmcys.yesstevemodel.capability.PlayerCapability;
 import com.elfmcys.yesstevemodel.client.entity.GeoEntity;
 import com.elfmcys.yesstevemodel.geckolib3.core.controller.IAnimationController;
 import com.elfmcys.yesstevemodel.client.renderer.AnimationDebugOverlay;
-import com.elfmcys.yesstevemodel.command.subcommands.client.NpcCommand;
 import com.elfmcys.yesstevemodel.command.subcommands.client.WatchCommand;
 import com.elfmcys.yesstevemodel.command.subcommands.client.DebugCommand;
 import com.elfmcys.yesstevemodel.command.subcommands.client.MoLangCommand;
@@ -81,7 +80,6 @@ public class RootClientCommand {
         root.then(MoLangCommand.register());
         root.then(WatchCommand.register());
         root.then(DebugCommand.register());
-        root.then(NpcCommand.register());
         commandDispatcher.register(root);
     }
 

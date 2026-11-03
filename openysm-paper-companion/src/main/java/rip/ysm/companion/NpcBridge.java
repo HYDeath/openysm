@@ -34,6 +34,16 @@ final class NpcBridge implements Listener {
     /** 第二个属性：该 NPC 持续播放的 YSM 动作名（空串表示不播）。与模型分开存，便于单独清除。 */
     static final String ACTION_ATTRIBUTE_NAME = "ysm_action";
 
+    /**
+     * 第三个「属性」其实不是属性：点击动作走 FancyNpcs 原生的 {@code NpcAction} 机制
+     * （{@code ysm_action_once}），由 {@link YsmClickAction} 实现。这样管理员能用现成的
+     * {@code /npc action <npc> add right_click ysm_action_once <动作名>} 绑定，
+     * 触发时机、冷却、ANY_CLICK 叠加顺序都由 FancyNpcs 负责，我们不用另造一套。
+     */
+    static final String CLICK_ACTION_NAME = YsmClickAction.ACTION_NAME;
+    /** 存入 NpcData 的触发配置：ANY|动作 / RIGHT|动作 / LEFT|动作。 */
+    static final String CLICK_ACTION_ATTRIBUTE_NAME = "ysm_click_action";
+
     /** 单个字段的长度上限，防止有人往属性里塞超长字符串。 */
     private static final int MAX_FIELD_LENGTH = 256;
 
@@ -51,12 +61,20 @@ final class NpcBridge implements Listener {
     /** {@code de.oliver.fancynpcs.api.NpcData} 接口/类方法。 */
     private Method npcDataGetName;
     private Method npcDataGetAttributes;
+    private Method npcDataGetActions;
     private Method npcDataAddAttribute;
     private Method npcDataRemoveAttribute;
+    private Method npcDataAddAction;
+    private Method npcDataRemoveAction;
+    private Class<?> actionTriggerClass;
+    private Class<?> npcActionClass;
 
-    // 已注册的两个属性实例：写回 NpcData 时要给出同一个对象，不能新建。
+    // 已注册的三个属性实例：写回 NpcData 时要给出同一个对象，不能新建。
     private Object modelAttribute;
     private Object actionAttribute;
+    private Object clickActionAttribute;
+    /** 注册进 FancyNpcs 的 {@code ysm_action_once} 动作实例。 */
+    private Object clickActionInstance;
     /** {@code Npc.updateForAll()}：改完属性让 FancyNpcs 重新推给所有观察者。 */
     private Method npcUpdateForAll;
 
@@ -87,15 +105,20 @@ final class NpcBridge implements Listener {
             this.npcGetEntityId = npcClass.getMethod("getEntityId");
             this.npcDataGetName = npcDataClass.getMethod("getName");
             this.npcDataGetAttributes = npcDataClass.getMethod("getAttributes");
+            this.npcDataGetActions = npcDataClass.getMethod("getActions");
             this.npcUpdateForAll = npcClass.getMethod("updateForAll");
             // addAttribute(NpcAttribute,String) / removeAttribute(NpcAttribute) 的第一个参数在
             // init() 末尾拿到属性实例后再绑定，这里只解析一次签名里的属性类型。
             this.npcDataClassRef = npcDataClass;
+            this.actionTriggerClass = Class.forName("de.oliver.fancynpcs.api.actions.ActionTrigger");
+            this.npcActionClass = Class.forName("de.oliver.fancynpcs.api.actions.NpcAction");
 
             // 保存实例以便 collectAll() 调用（getAllNpcs 是实例方法）。
             this.npcManagerInstance = npcManager;
 
             registerYsmAttribute(attrManagerClass, attrManager);
+            registerClickAction(Class.forName("de.oliver.fancynpcs.api.actions.ActionManager")
+                    .cast(api.getClass().getMethod("getActionManager").invoke(api)));
             registerSpawnListener();
             this.present = true;
             logger.info("[OpenYSM] FancyNpcs detected, NPC YSM model integration enabled");
@@ -132,13 +155,37 @@ final class NpcBridge implements Listener {
                 .newInstance(ACTION_ATTRIBUTE_NAME, new ArrayList<String>(),
                         List.of(EntityType.PLAYER),
                         (java.util.function.BiConsumer<Object, String>) this::onAttributeApplied);
+        this.clickActionAttribute = attrClass
+                .getConstructor(String.class, List.class, List.class, java.util.function.BiConsumer.class)
+                .newInstance(CLICK_ACTION_ATTRIBUTE_NAME, new ArrayList<String>(),
+                        List.of(EntityType.PLAYER),
+                        (java.util.function.BiConsumer<Object, String>) this::onClickActionAttributeApplied);
         Method register = attrManagerClass.getMethod("registerAttribute", attrClass);
         register.invoke(attrManager, modelAttribute);
         register.invoke(attrManager, actionAttribute);
+        register.invoke(attrManager, clickActionAttribute);
 
         // 写回 NpcData 用的方法：属性表以 NpcAttribute 实例为 key，必须传回同一个实例。
         this.npcDataAddAttribute = npcDataClassRef.getMethod("addAttribute", attrClass, String.class);
         this.npcDataRemoveAttribute = npcDataClassRef.getMethod("removeAttribute", attrClass);
+        this.npcDataAddAction = npcDataClassRef.getMethod("addAction", actionTriggerClass, int.class,
+                npcActionClass, String.class);
+        this.npcDataRemoveAction = npcDataClassRef.getMethod("removeAction", actionTriggerClass, npcActionClass);
+    }
+
+    /**
+     * 把「点一下就播这个动作」注册成 FancyNpcs 的原生动作 {@code ysm_action_once}。
+     *
+     * <p>复用它的动作系统而不是自己监听交互事件，好处是：管理员能用现成的
+     * {@code /npc action <npc> add right_click ysm_action_once <动作名>} 绑定，
+     * 而且触发时机、冷却、ANY_CLICK 的叠加顺序都由 FancyNpcs 负责，我们不用重写一遍。</p>
+     */
+    private void registerClickAction(Object actionManager) throws ReflectiveOperationException {
+        Class<?> actionClass = Class.forName("de.oliver.fancynpcs.api.actions.NpcAction");
+        Class<?> actionManagerClass = Class.forName("de.oliver.fancynpcs.api.actions.ActionManager");
+        Object impl = new YsmClickAction(this);
+        actionManagerClass.getMethod("registerAction", actionClass).invoke(actionManager, impl);
+        this.clickActionInstance = impl;
     }
 
     /**
@@ -153,7 +200,82 @@ final class NpcBridge implements Listener {
         if (model == null || !model.usesYsm()) {
             return;
         }
-        plugin.onNpcModelChanged(model.entityId(), model.name(), model.modelId(), model.textureId(), model.actionName());
+        plugin.onNpcModelChanged(model.entityId(), model.name(), model.modelId(), model.textureId(),
+                model.actionName(), model.clickAction());
+    }
+
+    private void onClickActionAttributeApplied(Object npc, String value) {
+        if (npc == null) {
+            return;
+        }
+        try {
+            Object data = npcGetData.invoke(npc);
+            updateClickAction(data, value == null ? "" : value);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logger.fine("[OpenYSM] click action attribute failed: " + e);
+        }
+    }
+
+    /** Sync the stored `TRIGGER|animationName` value into FancyNpcs' native action list. */
+    private void updateClickAction(Object data, String encoded) throws ReflectiveOperationException {
+        if (clickActionInstance == null || npcDataRemoveAction == null || npcDataAddAction == null || data == null) {
+            return;
+        }
+        String value = encoded == null ? "" : encoded.trim();
+        String triggerName = "RIGHT_CLICK";
+        String animationName = value;
+        int separator = value.indexOf('|');
+        if (separator >= 0) {
+            triggerName = value.substring(0, separator).trim().toUpperCase(java.util.Locale.ROOT);
+            animationName = value.substring(separator + 1).trim();
+        }
+        triggerName = switch (triggerName) {
+            case "RIGHT", "RIGHT_CLICK" -> "RIGHT_CLICK";
+            case "LEFT", "LEFT_CLICK" -> "LEFT_CLICK";
+            case "ANY", "ANY_CLICK" -> "ANY_CLICK";
+            default -> "RIGHT_CLICK";
+        };
+        for (Object trigger : (Object[]) actionTriggerClass.getEnumConstants()) {
+            npcDataRemoveAction.invoke(data, trigger, clickActionInstance);
+        }
+        if (animationName.isBlank()) {
+            return;
+        }
+        Object trigger = actionTriggerClass.getMethod("getByName", String.class).invoke(null, triggerName);
+        if (trigger != null) {
+            npcDataAddAction.invoke(data, trigger, 0, clickActionInstance, animationName);
+        }
+    }
+
+    private String readClickAction(Object data) throws ReflectiveOperationException {
+        return readAttributeValue(data, CLICK_ACTION_ATTRIBUTE_NAME);
+    }
+
+    /**
+     * 点击触发的动作：让指定 NPC 立刻播一次动作（不改成常驻）。
+     *
+     * <p>与 {@code ysm_action} 的区别是它只播一次、不写入 NPC 的持久状态，因此点击完看的人会回到
+     * 待机姿态，适合「打个招呼」这类交互。由 {@link YsmClickAction} 在 FancyNpcs 的动作线程上回调。</p>
+     */
+    void playActionOnce(Object npc, Player player, String actionName) {
+        if (!present || player == null || actionName == null || actionName.isBlank()) {
+            return;
+        }
+        if (!isSafe(actionName)) {
+            return;
+        }
+        try {
+            Object entityIdObj = npcGetEntityId.invoke(npc);
+            int entityId = entityIdObj instanceof Integer i ? i : -1;
+            if (entityId < 0) {
+                return;
+            }
+            logger.info("[OpenYSM] NPC click action '" + actionName + "' on entity " + entityId
+                    + " for " + player.getName());
+            plugin.onNpcActionOnce(player, entityId, actionName.trim());
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logger.fine("[OpenYSM] click action failed: " + e);
+        }
     }
 
     /**
@@ -209,7 +331,7 @@ final class NpcBridge implements Listener {
             }
             for (Object npc : npcs) {
                 NpcModel model = readNpc(npc);
-                if (model != null && model.usesYsm()) {
+                if (model != null && model.entityId() >= 0) {
                     out.add(model);
                 }
             }
@@ -217,6 +339,33 @@ final class NpcBridge implements Listener {
             logger.warning("[OpenYSM] failed to enumerate NPCs: " + e);
         }
         return out;
+    }
+
+    Map<String, String> nativeSettings(String npcName) {
+        try {
+            Object npc = findByName(npcName);
+            return npc == null ? Map.of() : NpcNativeEditor.snapshot(npc);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logger.warning("[OpenYSM] failed to collect native NPC settings: " + e);
+            return Map.of();
+        }
+    }
+
+    String configure(Player player, String npcName, String key, String value) {
+        if (!present) return "FancyNpcs 集成未就绪";
+        try {
+            String error = NpcNativeEditor.configure(player, npcName, key, value, plugin::removeNpcModel);
+            if (error == null) {
+                Object npc = findByName(npcName);
+                NpcModel model = npc == null ? null : readNpc(npc);
+                if (model != null) plugin.onNpcModelChanged(model.entityId(), model.name(), model.modelId(),
+                        model.textureId(), model.actionName(), model.clickAction());
+            }
+            return error;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logger.warning("[OpenYSM] native NPC edit failed: " + e);
+            return "原生 NPC 修改失败，请检查服务端日志";
+        }
     }
 
     private NpcModel readNpc(Object npc) {
@@ -231,7 +380,12 @@ final class NpcBridge implements Listener {
             String name = nameObj == null ? "" : nameObj.toString();
             ParsedModel parsed = parse(readAttributeValue(data, ATTRIBUTE_NAME));
             String action = readAttributeValue(data, ACTION_ATTRIBUTE_NAME);
-            return new NpcModel(entityId, name, parsed.modelId(), parsed.textureId(), action == null ? "" : action);
+            String clickAction = readAttributeValue(data, CLICK_ACTION_ATTRIBUTE_NAME);
+            if (clickAction.isBlank()) {
+                clickAction = readClickAction(data);
+            }
+            return new NpcModel(entityId, name, parsed.modelId(), parsed.textureId(),
+                    action == null ? "" : action, clickAction);
         } catch (ReflectiveOperationException | RuntimeException e) {
             logger.fine("[OpenYSM] failed to read NPC: " + e);
             return null;
@@ -268,6 +422,17 @@ final class NpcBridge implements Listener {
      * @return null 表示成功，否则是给管理员看的失败原因
      */
     String applyEdit(String npcName, String modelId, String textureId, String actionName) {
+        return applyEdit(npcName, modelId, textureId, actionName, "");
+    }
+
+    /**
+     * 写入一个 NPC 的 YSM 模型、待机动作与点击动作。
+     *
+     * @param clickAction 点击时播放的动作名；空表示移除该点击动作
+     * @return null 表示成功，否则是给管理员看的失败原因
+     */
+    String applyEdit(String npcName, String modelId, String textureId,
+                     String actionName, String clickAction) {
         if (!present) {
             return "FancyNpcs 集成未就绪";
         }
@@ -280,7 +445,7 @@ final class NpcBridge implements Listener {
             if (data == null) {
                 return "无法读取 NPC 数据";
             }
-            if (!isSafe(modelId) || !isSafe(textureId) || !isSafe(actionName)) {
+            if (!isSafe(modelId) || !isSafe(textureId) || !isSafe(actionName) || !isSafe(clickAction)) {
                 return "模型/材质/动作名过长或含非法字符";
             }
             String modelValue = modelId == null || modelId.isBlank()
@@ -288,11 +453,15 @@ final class NpcBridge implements Listener {
             // 先写模型：模型变化会重建渲染，动作要跟着一起生效。
             writeAttribute(data, modelAttribute, modelValue, npc);
             writeAttribute(data, actionAttribute, actionName == null ? "" : actionName.trim(), npc);
+            writeAttribute(data, clickActionAttribute, clickAction == null ? "" : clickAction.trim(), npc);
+            // Clearing an attribute does not invoke its callback; explicitly clear the native action too.
+            updateClickAction(data, clickAction);
             npcUpdateForAll.invoke(npc);
+            npcManagerInstance.getClass().getMethod("saveNpcs", boolean.class).invoke(npcManagerInstance, false);
             NpcModel updated = readNpc(npc);
             if (updated != null) {
                 plugin.onNpcModelChanged(updated.entityId(), updated.name(), updated.modelId(),
-                        updated.textureId(), updated.actionName());
+                        updated.textureId(), updated.actionName(), updated.clickAction());
             }
             return null;
         } catch (ReflectiveOperationException | RuntimeException e) {
@@ -316,6 +485,7 @@ final class NpcBridge implements Listener {
         if (!(all instanceof java.util.Collection<?> npcs)) {
             return null;
         }
+        Object match = null;
         for (Object npc : npcs) {
             Object data = npcGetData.invoke(npc);
             if (data == null) {
@@ -323,10 +493,11 @@ final class NpcBridge implements Listener {
             }
             Object nameObj = npcDataGetName.invoke(data);
             if (nameObj != null && npcName.equals(nameObj.toString())) {
-                return npc;
+                if (match != null) return null; // The wire identifies by name: never guess between owners.
+                match = npc;
             }
         }
-        return null;
+        return match;
     }
 
     /** 解析 {@code modelId|textureId}；超长或含控制字符则视为空（不使用 YSM 模型）。 */
@@ -356,7 +527,8 @@ final class NpcBridge implements Listener {
     }
 
     /** 一个 NPC 当前的 YSM 模型。{@code entityId} 是后端分配的数值 id，为 -1 表示尚未创建。 */
-    record NpcModel(int entityId, String name, String modelId, String textureId, String actionName) {
+    record NpcModel(int entityId, String name, String modelId, String textureId,
+                    String actionName, String clickAction) {
         boolean usesYsm() {
             return modelId != null && !modelId.isBlank();
         }

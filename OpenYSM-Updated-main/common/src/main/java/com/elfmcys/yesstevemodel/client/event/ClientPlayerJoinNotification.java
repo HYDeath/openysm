@@ -54,6 +54,7 @@ public final class ClientPlayerJoinNotification {
     }
 
     private static void onPlayerQuit(LocalPlayer player) {
+        com.elfmcys.yesstevemodel.client.gui.NpcEditorScreen.resetSession();
         if (notified) {
             notified = false;
             if (!YesSteveModel.isAvailable()) {

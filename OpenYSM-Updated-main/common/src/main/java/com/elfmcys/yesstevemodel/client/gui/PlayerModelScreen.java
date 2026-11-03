@@ -77,6 +77,8 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
     private int maxPage;
 
     private EditBox searchBox;
+    private final java.util.function.Consumer<String> npcModelSelection;
+    private final Screen npcPickerReturnScreen;
 
     private Category category;
 
@@ -97,7 +99,14 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
     }
 
     public PlayerModelScreen() {
+        this(null, null);
+    }
+
+    /** Uses the native YSM model browser as a picker without changing the local player's model. */
+    public PlayerModelScreen(java.util.function.Consumer<String> npcModelSelection, Screen returnScreen) {
         super(Component.literal("YSM Player Model GUI"));
+        this.npcModelSelection = npcModelSelection;
+        this.npcPickerReturnScreen = returnScreen;
         this.hiddenModels = Sets.newHashSet();
         this.filteredModels = Maps.newHashMap();
         this.filteredPacks = Maps.newHashMap();
@@ -111,8 +120,17 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
         this.modelPackMap = new Object2ReferenceOpenHashMap<>(ClientModelManager.getModelPackMap());
     }
 
+    @Override
+    public void onClose() {
+        if (npcModelSelection != null) {
+            rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), npcPickerReturnScreen);
+            return;
+        }
+        super.onClose();
+    }
+
     public ModelButton createModelButton(int x, int y, boolean isAuthLocked, PlayerPreviewEntity previewEntity, ModelAssembly modelAssembly) {
-        return new ModelButton(x, y, isAuthLocked, previewEntity, modelAssembly);
+        return new ModelButton(x, y, isAuthLocked, previewEntity, modelAssembly, npcModelSelection);
     }
 
     public Screen createTextureScreen(PlayerModelScreen other, String str, ModelAssembly modelAssembly) {

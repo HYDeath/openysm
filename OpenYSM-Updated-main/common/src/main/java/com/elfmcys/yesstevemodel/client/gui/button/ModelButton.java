@@ -39,6 +39,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 public class ModelButton extends Button {
 
@@ -65,6 +66,9 @@ public class ModelButton extends Button {
     private final Component displayName;
 
     @Nullable
+    private final Consumer<String> selectionCallback;
+
+    @Nullable
     private IResourceLocatable backgroundTexture;
 
     @Nullable
@@ -82,8 +86,14 @@ public class ModelButton extends Button {
     private long lastHoverTime;
 
     public ModelButton(int x, int y, boolean isAuthLocked, PlayerPreviewEntity playerPreviewEntity, ModelAssembly textureRegistry) {
+        this(x, y, isAuthLocked, playerPreviewEntity, textureRegistry, null);
+    }
+
+    public ModelButton(int x, int y, boolean isAuthLocked, PlayerPreviewEntity playerPreviewEntity,
+                       ModelAssembly textureRegistry, @Nullable Consumer<String> selectionCallback) {
         super(x, y, 52, 90, createDisplayName(playerPreviewEntity, textureRegistry), button -> {
         }, DEFAULT_NARRATION);
+        this.selectionCallback = selectionCallback;
         this.backgroundTexture = null;
         this.foregroundTexture = null;
         this.tooltipLines = null;
@@ -134,6 +144,13 @@ public class ModelButton extends Button {
 
     @Override
     public void onPress(InputWithModifiers input) {
+        if (selectionCallback != null) {
+            if (!isStarred && modelIdHolder.getModelAssembly() != null) {
+                String texture = modelIdHolder.getCurrentTextureName();
+                selectionCallback.accept(modelIdHolder.getModelId() + "|" + (texture == null ? "" : texture));
+            }
+            return;
+        }
         if (this.isStarred) {
             return;
         }

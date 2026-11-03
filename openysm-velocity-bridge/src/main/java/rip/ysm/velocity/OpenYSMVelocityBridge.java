@@ -113,8 +113,13 @@ public final class OpenYSMVelocityBridge {
     private final Map<String, NpcState> npcStates = new ConcurrentHashMap<>();
     /** Backend servers whose companion speaks a protocol new enough to send NPC packets. */
     private final Set<String> npcCapableServers = ConcurrentHashMap.newKeySet();
-    /** Editor request id -> the player waiting for the answer. Bounded by the request rate, not by player count. */
-    private final Map<Integer, UUID> npcRequestOwners = new ConcurrentHashMap<>();
+    /** Proxy -> companion native NPC setting request: UUID, requestId, npcName, key, value. */
+    private static final int P2M_NPC_CONFIGURE = 6;
+    private static final int MAX_NPC_SETTINGS = 512;
+    private static final long NPC_REQUEST_TIMEOUT_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(15L);
+    /** An editor reply belongs to one backend and one player connection generation only. */
+    private record PendingNpcRequest(UUID owner, String backend, long generation, long deadlineNanos) { }
+    private final Map<Integer, PendingNpcRequest> npcRequestOwners = new ConcurrentHashMap<>();
     private final AtomicInteger nextNpcRequestId = new AtomicInteger();
 
     // config
@@ -704,6 +709,7 @@ public final class OpenYSMVelocityBridge {
         Player player = event.getPlayer();
         UUID id = player.getUniqueId();
         long gen = bumpGeneration(id);
+        clearNpcRequests(id);
         handshakeStartedGeneration.remove(id);
         // New backend: the client handshakes again and the entity id is stale until the companion reports the new one.
         entityIds.remove(id);
@@ -751,6 +757,7 @@ public final class OpenYSMVelocityBridge {
         UUID id = event.getPlayer().getUniqueId();
         // Nothing scheduled for the old connection may match a later one, so just forget the generation.
         connectGeneration.remove(id);
+        clearNpcRequests(id);
         handshakeStartedGeneration.remove(id);
         readyGeneration.remove(id);
         announcedGeneration.remove(id);
@@ -827,6 +834,11 @@ public final class OpenYSMVelocityBridge {
             case BridgeProtocol.C2S_VERSION_CHECK -> {
                 UUID playerId = player.getUniqueId();
                 readyClients.add(playerId);
+                // The editor command stays hidden unless the proxy explicitly authorizes this connection.
+                // This is only a UI affordance; every incoming editor request is checked again below.
+                boolean npcAdmin = player.hasPermission("openysm.npc.admin");
+                sendNpcEditResult(player, -1, npcAdmin, npcAdmin ? "NPC 编辑权限已确认"
+                        : "需要 openysm.npc.admin 权限");
                 long generation = currentGeneration(playerId);
                 if (generation > 0L) {
                     readyGeneration.put(playerId, generation);
@@ -856,20 +868,21 @@ public final class OpenYSMVelocityBridge {
 
     /**
      * Dispatches one admin editor request. The payload's first field after the discriminator is the op,
-     * matching {@code C2SNpcEditorPacket}: 0 = request the NPC list, 1 = edit one NPC.
+     * matching {@code C2SNpcEditorPacket}: 0 = request the NPC list, 1 = edit YSM, 2 = configure native settings.
      *
-     * <p>Both halves need {@code openysm.npc.admin}: the editor can change what every player sees, so a
+     * <p>All operations need {@code openysm.npc.admin}: the editor can change what every player sees, so a
      * player who merely has the mod installed must not be able to use it.</p>
      */
     private void relayNpcEditor(Player sender, byte[] inner) {
         if (!sender.hasPermission("openysm.npc.admin")) {
-            sendNpcEditResult(sender, 0, false, "需要 openysm.npc.admin 权限");
+            sendNpcEditResult(sender, -1, false, "需要 openysm.npc.admin 权限");
             return;
         }
         Optional<ServerConnection> conn = sender.getCurrentServer();
         if (conn.isEmpty()) {
             return;
         }
+        // Editor requests must ride the requester's connection: the companion verifies its carrier UUID.
         RegisteredServer server = conn.get().getServer();
         if (!npcCapableServers.contains(serverKey(server))) {
             sendNpcEditResult(sender, 0, false, "该后端未启用 NPC 支持（companion 版本过旧）");
@@ -878,29 +891,42 @@ public final class OpenYSMVelocityBridge {
         int[] offset = {1};
         int op = YsmWire.readVarInt(inner, offset);
         if (op == 0) {
-            int requestId = nextNpcRequestId.incrementAndGet();
-            npcRequestOwners.put(requestId, sender.getUniqueId());
-            sendCompanion(server, buildNpcListRequest(sender.getUniqueId(), requestId));
+            int requestId = trackNpcRequest(sender, server);
+            conn.get().sendPluginMessage(companionChannel, buildNpcListRequest(sender.getUniqueId(), requestId));
             return;
         }
-        if (op != 1) {
+        if (op != 1 && op != 2) {
             return;
         }
         String npcName = YsmWire.readUtf(inner, offset);
         String modelId = YsmWire.readUtf(inner, offset);
         String textureId = YsmWire.readUtf(inner, offset);
         String actionName = YsmWire.readUtf(inner, offset);
-        if (npcName == null || modelId == null || textureId == null || actionName == null) {
+        String clickAction = YsmWire.readUtf(inner, offset);
+        if (npcName == null || modelId == null || textureId == null || actionName == null || clickAction == null) {
+            return;
+        }
+        if (op == 2) {
+            // CONFIGURE retains the client's six-field layout: modelId = key, textureId = value.
+            if (npcName.isBlank() || npcName.length() > 128
+                    || modelId.isBlank() || modelId.length() > 128 || textureId.length() > 4096
+                    || actionName.length() > 128 || clickAction.length() > 128) {
+                return;
+            }
+            int requestId = trackNpcRequest(sender, server);
+            conn.get().sendPluginMessage(companionChannel,
+                    buildNpcConfigure(sender.getUniqueId(), requestId, npcName, modelId, textureId));
             return;
         }
         // Cheap sanity limits: an NPC name or a model id longer than this is not a real edit.
         if (npcName.isBlank() || npcName.length() > 128
-                || modelId.length() > 256 || textureId.length() > 256 || actionName.length() > 128) {
+                || modelId.length() > 256 || textureId.length() > 256
+                || actionName.length() > 128 || clickAction.length() > 256) {
             return;
         }
-        int requestId = nextNpcRequestId.incrementAndGet();
-        npcRequestOwners.put(requestId, sender.getUniqueId());
-        sendCompanion(server, buildNpcEdit(sender.getUniqueId(), requestId, npcName, modelId, textureId, actionName));
+        int requestId = trackNpcRequest(sender, server);
+        conn.get().sendPluginMessage(companionChannel, buildNpcEdit(sender.getUniqueId(), requestId, npcName, modelId,
+                textureId, actionName, clickAction));
     }
 
     private void handleCompanion(RegisteredServer server, byte[] data) {
@@ -1051,21 +1077,66 @@ public final class OpenYSMVelocityBridge {
                 sendNpcModelTo(viewer, entityId, modelId, textureId == null ? "" : textureId,
                         actionName == null ? "" : actionName);
             }
-            case BridgeProtocol.M2P_NPC_LIST -> handleNpcList(data, offset);
-            case BridgeProtocol.M2P_NPC_EDIT_RESULT -> handleNpcEditResult(data, offset);
+            case BridgeProtocol.M2P_NPC_ACTION_ONCE -> {
+                UUID viewerId = readUuid(data, offset);
+                int entityId = YsmWire.readVarInt(data, offset);
+                String actionName = YsmWire.readUtf(data, offset);
+                if (viewerId == null || entityId < 0 || actionName == null || actionName.isBlank()) {
+                    return;
+                }
+                Player viewer = proxy.getPlayer(viewerId).orElse(null);
+                if (viewer == null) {
+                    return;
+                }
+                // Deliberately not written into npcStates and not broadcast: this is one viewer's click.
+                sendYsm(viewer, YsmWire.wrap(buildPlayerAnimationState(entityId, actionName)));
+            }
+            case BridgeProtocol.M2P_NPC_LIST -> handleNpcList(server, data, offset);
+            case BridgeProtocol.M2P_NPC_EDIT_RESULT -> handleNpcEditResult(server, data, offset);
             default -> {
             }
         }
     }
 
-    /** Companion answer to an editor list request; relayed to the one player that asked. */
-    private void handleNpcList(byte[] data, int[] offset) {
-        int requestId = YsmWire.readVarInt(data, offset);
-        UUID ownerId = npcRequestOwners.remove(requestId);
-        if (ownerId == null) {
-            return;
+    private int trackNpcRequest(Player owner, RegisteredServer backend) {
+        int requestId = nextNpcRequestId.incrementAndGet();
+        PendingNpcRequest pending = new PendingNpcRequest(owner.getUniqueId(), serverKey(backend),
+                currentGeneration(owner.getUniqueId()), System.nanoTime() + NPC_REQUEST_TIMEOUT_NANOS);
+        npcRequestOwners.put(requestId, pending);
+        scheduler.schedule(() -> npcRequestOwners.remove(requestId, pending),
+                NPC_REQUEST_TIMEOUT_NANOS, java.util.concurrent.TimeUnit.NANOSECONDS);
+        return requestId;
+    }
+
+    private void clearNpcRequests(UUID owner) {
+        npcRequestOwners.entrySet().removeIf(entry -> entry.getValue().owner().equals(owner));
+    }
+
+    /** Consume a reply only from its originating backend; stale sessions never receive it. */
+    private Player takeNpcRequestOwner(RegisteredServer backend, int requestId) {
+        PendingNpcRequest pending = npcRequestOwners.get(requestId);
+        if (pending == null || !pending.backend().equals(serverKey(backend))) {
+            return null;
         }
-        Player owner = proxy.getPlayer(ownerId).orElse(null);
+        if (!npcRequestOwners.remove(requestId, pending)) {
+            return null;
+        }
+        Player owner = proxy.getPlayer(pending.owner()).orElse(null);
+        if (System.nanoTime() - pending.deadlineNanos() >= 0L
+                || pending.generation() <= 0L || owner == null
+                || !generationMatches(owner, pending.generation())
+                || !owner.hasPermission("openysm.npc.admin")) {
+            return null;
+        }
+        return owner.getCurrentServer()
+                .filter(conn -> pending.backend().equals(serverKey(conn.getServer())))
+                .map(conn -> owner).orElse(null);
+    }
+
+    /** Companion answer to an editor list request; relayed to the one player that asked. */
+    private void handleNpcList(RegisteredServer backend, byte[] data, int[] offset) {
+        int requestId = YsmWire.readVarInt(data, offset);
+        Player owner = takeNpcRequestOwner(backend, requestId);
         if (owner == null) {
             return;
         }
@@ -1081,6 +1152,7 @@ public final class OpenYSMVelocityBridge {
             String modelId = YsmWire.readUtf(data, offset);
             String textureId = YsmWire.readUtf(data, offset);
             String actionName = YsmWire.readUtf(data, offset);
+            String clickAction = YsmWire.readUtf(data, offset);
             int entityId = YsmWire.readVarInt(data, offset);
             if (name == null) {
                 return;
@@ -1089,19 +1161,30 @@ public final class OpenYSMVelocityBridge {
             YsmWire.writeUtf(out, modelId == null ? "" : modelId);
             YsmWire.writeUtf(out, textureId == null ? "" : textureId);
             YsmWire.writeUtf(out, actionName == null ? "" : actionName);
+            YsmWire.writeUtf(out, clickAction == null ? "" : clickAction);
             YsmWire.writeVarInt(out, entityId);
+            int settingCount = YsmWire.readVarInt(data, offset);
+            if (settingCount < 0 || settingCount > MAX_NPC_SETTINGS) {
+                return;
+            }
+            YsmWire.writeVarInt(out, settingCount);
+            for (int j = 0; j < settingCount; j++) {
+                String key = YsmWire.readUtf(data, offset);
+                String value = YsmWire.readUtf(data, offset);
+                if (key == null || value == null || key.length() > 128 || value.length() > 4096) {
+                    return;
+                }
+                YsmWire.writeUtf(out, key);
+                YsmWire.writeUtf(out, value);
+            }
         }
         sendYsm(owner, YsmWire.wrap(out.toByteArray()));
     }
 
     /** Companion answer to an editor change; only the author hears about it. */
-    private void handleNpcEditResult(byte[] data, int[] offset) {
+    private void handleNpcEditResult(RegisteredServer backend, byte[] data, int[] offset) {
         int requestId = YsmWire.readVarInt(data, offset);
-        UUID ownerId = npcRequestOwners.remove(requestId);
-        if (ownerId == null) {
-            return;
-        }
-        Player owner = proxy.getPlayer(ownerId).orElse(null);
+        Player owner = takeNpcRequestOwner(backend, requestId);
         if (owner == null) {
             return;
         }
@@ -2272,7 +2355,7 @@ public final class OpenYSMVelocityBridge {
     }
 
     private byte[] buildNpcEdit(UUID player, int requestId, String npcName,
-                                String modelId, String textureId, String actionName) {
+                                String modelId, String textureId, String actionName, String clickAction) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         YsmWire.writeVarInt(out, BridgeProtocol.P2M_NPC_EDIT);
         writeUuid(out, player);
@@ -2281,6 +2364,18 @@ public final class OpenYSMVelocityBridge {
         YsmWire.writeUtf(out, modelId);
         YsmWire.writeUtf(out, textureId);
         YsmWire.writeUtf(out, actionName);
+        YsmWire.writeUtf(out, clickAction);
+        return out.toByteArray();
+    }
+
+    private byte[] buildNpcConfigure(UUID player, int requestId, String npcName, String key, String value) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        YsmWire.writeVarInt(out, P2M_NPC_CONFIGURE);
+        writeUuid(out, player);
+        YsmWire.writeVarInt(out, requestId);
+        YsmWire.writeUtf(out, npcName);
+        YsmWire.writeUtf(out, key);
+        YsmWire.writeUtf(out, value);
         return out.toByteArray();
     }
 

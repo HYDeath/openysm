@@ -38,7 +38,7 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
 
     private static final String CHANNEL = "openysm:bridge";
     /** Bumped when the companion protocol gains packets: the proxy disables NPC support for older peers. */
-    private static final int COMPANION_PROTO_VERSION = 2;
+    private static final int COMPANION_PROTO_VERSION = 3;
 
     // Backend -> Proxy
     private static final int M2P_HELLO = 1;
@@ -50,6 +50,8 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
     private static final int M2P_NPC_STATE = 9;
     private static final int M2P_NPC_CLEAR = 10;
     private static final int M2P_NPC_VIEW = 11;
+    /** 一次性的点击动作：只对该次交互的玩家播一次。payload: uuid(16B) entityId(varint) utf actionName. */
+    private static final int M2P_NPC_ACTION_ONCE = 14;
 
     // Proxy -> Backend
     private static final int P2M_REQUEST_ENTITY_IDS = 1;
@@ -57,11 +59,12 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
     private static final int P2M_REQUEST_NPCS = 3;
     private static final int P2M_NPC_LIST_REQUEST = 4;
     private static final int P2M_NPC_EDIT = 5;
+    private static final int P2M_NPC_CONFIGURE = 6;
     private static final int M2P_NPC_LIST = 12;
     private static final int M2P_NPC_EDIT_RESULT = 13;
 
     /** Cap for one UTF field read off the wire. Model ids are short; this only stops a corrupt frame. */
-    private static final int MAX_UTF_BYTES = 8192;
+    private static final int MAX_UTF_BYTES = 16384;
 
     private boolean folia;
     private NpcBridge npcBridge;
@@ -189,7 +192,8 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
      * FancyNpcs' own {@code Npc.update()}). Records the mapping and tells the proxy; the proxy is the
      * one that pushes it to viewers, because only it knows who has completed the YSM handshake.
      */
-    void onNpcModelChanged(int entityId, String name, String modelId, String textureId, String actionName) {
+    void onNpcModelChanged(int entityId, String name, String modelId, String textureId,
+                           String actionName, String clickAction) {
         if (entityId < 0) {
             return;
         }
@@ -197,13 +201,13 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
             removeNpcModel(entityId);
             return;
         }
-        NpcBridge.NpcModel model = new NpcBridge.NpcModel(entityId, name, modelId, textureId, actionName);
+        NpcBridge.NpcModel model = new NpcBridge.NpcModel(entityId, name, modelId, textureId, actionName, clickAction);
         npcModels.put(entityId, model);
         Player carrier = Bukkit.getOnlinePlayers().stream().findFirst().orElse(null);
         send(carrier, buildNpcState(model));
     }
 
-    private void removeNpcModel(int entityId) {
+    void removeNpcModel(int entityId) {
         if (npcModels.remove(entityId) == null) {
             return;
         }
@@ -232,12 +236,31 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
         send(viewer, out.toByteArray());
     }
 
+    /**
+     * A click action fires once for the player who clicked. It is deliberately NOT stored in
+     * {@link #npcModels}: it must not become the NPC's standing action, and other viewers must not see it.
+     */
+    void onNpcActionOnce(Player viewer, int entityId, String actionName) {
+        if (viewer == null || !viewer.isOnline() || entityId < 0
+                || actionName == null || actionName.isBlank()) {
+            return;
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeVarInt(out, M2P_NPC_ACTION_ONCE);
+        writeUuid(out, viewer.getUniqueId());
+        writeVarInt(out, entityId);
+        writeUtf(out, actionName);
+        send(viewer, out.toByteArray());
+    }
+
     /** Full re-announcement, used when the proxy (re)connects and its in-memory state is empty. */
-    private void reportAllNpcModels() {
-        if (npcBridge == null || !npcBridge.isPresent()) {
+    private void reportAllNpcModels() {        if (npcBridge == null || !npcBridge.isPresent()) {
             return;
         }
         for (NpcBridge.NpcModel model : npcBridge.collectAll()) {
+            if (!model.usesYsm()) {
+                continue;
+            }
             npcModels.put(model.entityId(), model);
             Player carrier = Bukkit.getOnlinePlayers().stream().findFirst().orElse(null);
             send(carrier, buildNpcState(model));
@@ -261,12 +284,17 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
             return;
         }
         Player carrier = Bukkit.getPlayer(requester);
-        if (carrier == null) {
-            // The requester may have gone; the proxy drops the request then, nothing to do here.
+        if (carrier == null) return;
+        if (!carrier.hasPermission("openysm.npc.admin")) {
+            sendNpcEditorResult(carrier, requestId, "需要 openysm.npc.admin 权限");
             return;
         }
         List<NpcBridge.NpcModel> npcs = npcBridge == null || !npcBridge.isPresent()
                 ? List.of() : npcBridge.collectAll();
+        if (npcs.size() > 4096) {
+            sendNpcEditorResult(carrier, requestId, "NPC 数量超过编辑器上限 4096");
+            return;
+        }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         writeVarInt(out, M2P_NPC_LIST);
         writeVarInt(out, requestId);
@@ -276,26 +304,57 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
             writeUtf(out, model.modelId() == null ? "" : model.modelId());
             writeUtf(out, model.textureId() == null ? "" : model.textureId());
             writeUtf(out, model.actionName() == null ? "" : model.actionName());
+            writeUtf(out, model.clickAction() == null ? "" : model.clickAction());
             writeVarInt(out, model.entityId());
+            Map<String, String> settings = npcBridge.nativeSettings(model.name());
+            writeVarInt(out, settings.size());
+            settings.forEach((key, value) -> { writeUtf(out, key); writeUtf(out, value); });
+            if (out.size() > org.bukkit.plugin.messaging.Messenger.MAX_MESSAGE_SIZE) {
+                sendNpcEditorResult(carrier, requestId, "NPC 列表超过 1MiB，请减少 NPC 动作或属性内容后重试");
+                return;
+            }
         }
         send(carrier, out.toByteArray());
     }
 
+    private void configureNpc(UUID requester, int requestId, String npcName, String key, String value) {
+        if (requester == null || requestId < 0) return;
+        Player player = Bukkit.getPlayer(requester);
+        if (player == null) return;
+        String error = !player.hasPermission("openysm.npc.admin") ? "需要 openysm.npc.admin 权限"
+                : npcBridge == null || !npcBridge.isPresent() ? "NPC 集成未就绪"
+                : npcBridge.configure(player, npcName, key, value);
+        sendNpcEditorResult(player, requestId, error);
+    }
+
+    private void sendNpcEditorResult(Player player, int requestId, String error) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeVarInt(out, M2P_NPC_EDIT_RESULT);
+        writeVarInt(out, requestId);
+        out.write(error == null ? 1 : 0);
+        writeUtf(out, error == null ? "已保存" : error);
+        send(player, out.toByteArray());
+    }
+
     /** Applies one editor change and answers with the outcome. */
     private void applyNpcEdit(UUID requester, int requestId, String npcName,
-                              String modelId, String textureId, String actionName) {
+                              String modelId, String textureId, String actionName, String clickAction) {
         if (requester == null || requestId < 0) {
             return;
         }
         Player carrier = Bukkit.getPlayer(requester);
         String error;
-        if (npcBridge == null || !npcBridge.isPresent()) {
+        if (carrier == null) return;
+        if (!carrier.hasPermission("openysm.npc.admin")) {
+            error = "需要 openysm.npc.admin 权限";
+        } else if (npcBridge == null || !npcBridge.isPresent()) {
             error = "NPC 集成未就绪";
         } else if (npcName == null || npcName.isBlank()) {
             error = "缺少 NPC 名称";
         } else {
             error = npcBridge.applyEdit(npcName, modelId == null ? "" : modelId,
-                    textureId == null ? "" : textureId, actionName == null ? "" : actionName);
+                    textureId == null ? "" : textureId, actionName == null ? "" : actionName,
+                    clickAction == null ? "" : clickAction);
         }
         if (carrier == null) {
             return;
@@ -375,7 +434,8 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
             case P2M_NPC_LIST_REQUEST -> {
                 UUID requester = readUuid(message, offset);
                 int requestId = readVarInt(message, offset);
-                sendNpcList(requester, requestId);
+                if (carrier.getUniqueId().equals(requester))
+                    runForPlayer(carrier, () -> sendNpcList(requester, requestId));
             }
             case P2M_NPC_EDIT -> {
                 UUID requester = readUuid(message, offset);
@@ -384,7 +444,18 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
                 String modelId = readUtf(message, offset);
                 String textureId = readUtf(message, offset);
                 String actionName = readUtf(message, offset);
-                applyNpcEdit(requester, requestId, npcName, modelId, textureId, actionName);
+                String clickAction = readUtf(message, offset);
+                if (carrier.getUniqueId().equals(requester))
+                    runForPlayer(carrier, () -> applyNpcEdit(requester, requestId, npcName, modelId, textureId, actionName, clickAction));
+            }
+            case P2M_NPC_CONFIGURE -> {
+                UUID requester = readUuid(message, offset);
+                int requestId = readVarInt(message, offset);
+                String npcName = readUtf(message, offset);
+                String key = readUtf(message, offset);
+                String value = readUtf(message, offset);
+                if (carrier.getUniqueId().equals(requester))
+                    runForPlayer(carrier, () -> configureNpc(requester, requestId, npcName, key, value));
             }
             case P2M_DO_SWING -> {
                 UUID uuid = readUuid(message, offset);

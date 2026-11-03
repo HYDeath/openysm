@@ -25,10 +25,10 @@ public class NpcCommand {
     }
 
     private static int openEditor(com.mojang.brigadier.context.CommandContext<CommandSourceStack> context) {
-        McClient.setScreen(Minecraft.getInstance(), new NpcEditorScreen());
+        NpcEditorScreen.requestOpen();
         if (Minecraft.getInstance().player != null) {
             Minecraft.getInstance().player.sendSystemMessage(
-                    Component.literal("NPC 编辑器已打开（需要 openysm.npc.admin 权限）"));
+                    Component.literal("正在验证 NPC 编辑权限…"));
         }
         return Command.SINGLE_SUCCESS;
     }

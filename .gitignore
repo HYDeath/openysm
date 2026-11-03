@@ -34,3 +34,4 @@ OpenYSM-Updated-main/libs/
 !**/gradle/wrapper/gradle-wrapper.jar
 !openysm-velocity-bridge/libs/openysm-core.jar
 !openysm-folia-bridge/libs/openysm-core.jar
+!openysm-paper-companion/libs/fn-v2-api-2.12.1+380.jar

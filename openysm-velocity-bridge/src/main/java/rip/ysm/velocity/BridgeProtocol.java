@@ -105,6 +105,12 @@ final class BridgeProtocol {
      * payload: viewerUuid(16B) entityId(varint) utf modelId utf textureId.
      */
     static final int M2P_NPC_VIEW = 11;
+    /**
+     * One NPC click action, played once for the player who clicked it. Not stored: it must not become
+     * the NPC's standing action, and other viewers must not see it.
+     * payload: viewerUuid(16B) entityId(varint) utf actionName.
+     */
+    static final int M2P_NPC_ACTION_ONCE = 14;
 
     // Proxy -> Backend
     /** Ask the companion to (re)report entity ids for all online players. payload: none. */
@@ -126,10 +132,10 @@ final class BridgeProtocol {
     static final int M2P_NPC_EDIT_RESULT = 13;
 
     /**
-     * Bumped to 2 when the NPC packets were added. A companion that still says 1 predates them, so the
-     * proxy keeps NPC support off instead of guessing at what the backend can send.
+     * Version 3 includes native NPC settings in editor lists. Older peers must not send their
+     * shorter list entries to the current editor.
      */
-    static final int COMPANION_PROTO_VERSION = 2;
+    static final int COMPANION_PROTO_VERSION = 3;
     /** The oldest companion protocol this proxy can work with at all. */
     static final int COMPANION_MIN_PROTO_VERSION = 1;
 }

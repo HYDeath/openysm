@@ -8,13 +8,16 @@ import rip.ysm.api.network.PacketContext;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
 
 /**
  * 管理员 NPC 编辑器的数据包，双向复用：
  *
  * <ul>
  *   <li>count == -1：一条编辑结果。字段为 {@code requestId, ok, message}。</li>
- *   <li>count >= 0：NPC 列表。每个条目为 {@code name, modelId, textureId, actionName, entityId}。</li>
+ *   <li>count >= 0：NPC 列表。每项为 {@code name, modelId, textureId, actionName, clickAction,
+ *       entityId, nativeSettings}；设置表按 VarInt 数量、UTF key/value 编码。</li>
  * </ul>
  *
  * <p>两类内容共用一个包 id，是为了不额外占用协议里稀缺的 discriminator。客户端靠负的 count 分辨。</p>
@@ -79,7 +82,14 @@ public class S2CNpcEditorPacket {
             buf.writeUtf(entry.modelId(), 256);
             buf.writeUtf(entry.textureId(), 256);
             buf.writeUtf(entry.actionName(), 128);
+            buf.writeUtf(entry.clickAction(), 128);
             buf.writeVarInt(entry.entityId());
+            if (entry.nativeSettings().size() > 512) throw new IllegalArgumentException("Too many NPC settings");
+            buf.writeVarInt(entry.nativeSettings().size());
+            entry.nativeSettings().forEach((key, value) -> {
+                buf.writeUtf(key, 128);
+                buf.writeUtf(value, 4096);
+            });
         }
     }
 
@@ -94,8 +104,14 @@ public class S2CNpcEditorPacket {
         }
         List<Entry> entries = new ArrayList<>(Math.min(kind, 256));
         for (int i = 0; i < kind; i++) {
-            entries.add(new Entry(buf.readUtf(128), buf.readUtf(256), buf.readUtf(256),
-                    buf.readUtf(128), buf.readVarInt()));
+            String name = buf.readUtf(128), model = buf.readUtf(256), texture = buf.readUtf(256);
+            String action = buf.readUtf(128), click = buf.readUtf(128);
+            int entity = buf.readVarInt();
+            int count = buf.readVarInt();
+            if (count < 0 || count > 512) throw new IllegalArgumentException("Invalid NPC settings count");
+            Map<String, String> settings = new LinkedHashMap<>();
+            for (int j = 0; j < count; j++) settings.put(buf.readUtf(128), buf.readUtf(4096));
+            entries.add(new Entry(name, model, texture, action, click, entity, settings));
         }
         return list(entries);
     }
@@ -107,7 +123,15 @@ public class S2CNpcEditorPacket {
     }
 
     /** 一个 NPC 在编辑器里的条目。{@code entityId} 仅用于调试显示。 */
-    public record Entry(String name, String modelId, String textureId, String actionName, int entityId) {
+    public record Entry(String name, String modelId, String textureId, String actionName,
+                        String clickAction, int entityId, Map<String, String> nativeSettings) {
+        public Entry {
+            nativeSettings = nativeSettings == null ? Map.of() : Map.copyOf(nativeSettings);
+        }
+        public Entry(String name, String modelId, String textureId, String actionName,
+                     String clickAction, int entityId) {
+            this(name, modelId, textureId, actionName, clickAction, entityId, Map.of());
+        }
     }
 
     /**

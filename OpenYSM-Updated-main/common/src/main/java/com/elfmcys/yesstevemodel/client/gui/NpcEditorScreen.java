@@ -1,557 +1,363 @@
 package com.elfmcys.yesstevemodel.client.gui;
 
 import com.elfmcys.yesstevemodel.client.ClientModelManager;
+import com.elfmcys.yesstevemodel.client.entity.PlayerPreviewEntity;
+import com.elfmcys.yesstevemodel.client.input.AnimationRouletteKey;
+import com.elfmcys.yesstevemodel.client.input.PlayerModelToggleKey;
+import com.elfmcys.yesstevemodel.client.model.ModelAssembly;
+import com.elfmcys.yesstevemodel.client.renderer.ModelPreviewRenderer;
 import com.elfmcys.yesstevemodel.network.NetworkHandler;
 import com.elfmcys.yesstevemodel.network.message.C2SNpcEditorPacket;
 import com.elfmcys.yesstevemodel.network.message.S2CNpcEditorPacket;
+import com.elfmcys.yesstevemodel.util.InputUtil;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import org.jetbrains.annotations.Nullable;
 import rip.ysm.compat.mc.McClient;
+import rip.ysm.gui.ModernAnimationRouletteScreen;
 import rip.ysm.gui.components.buttons.FooterButton;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 
-/**
- * 管理员 NPC 编辑器。只在 YSM MOD 内可用，数据经代理转发给后端的伴生插件，由它写进 FancyNpcs。
- *
- * <p>三个页签：模型（把服务器模型库里的一条模型挂到 NPC 上）、动作（该 NPC 常驻播的动作）、
- * 群组（多选若干 NPC 一次性套用同一个模型/动作）。</p>
- *
- * <p>界面持有一份草稿：改动先落在本地，按「保存」才发出去，按「取消」直接丢弃。这样管理员在
- * 模型库里来回翻不会把每一个没选中的 NPC 都改一遍。</p>
- */
-public class NpcEditorScreen extends Screen {
-
-    /** 当前打开着的编辑器。服务器回来的列表/结果都直接交给它。 */
-    @Nullable
-    private static NpcEditorScreen openInstance;
-
-    private static final int ROW_HEIGHT = 20;
-    private static final int PANEL_MARGIN = 30;
+/** NPC drafts stay isolated from the local player's model and are applied only by Save. */
+public final class NpcEditorScreen extends Screen {
+    @Nullable private static NpcEditorScreen openInstance;
+    private static boolean permissionChecked, permissionGranted, pendingOpen;
+    private static long openRequestedAt;
+    private static final int ROW = 30;
 
     private enum Tab {
-        MODEL("模型"), ACTION("动作"), GROUP("群组");
-
-        private final String label;
-
-        Tab(String label) {
-            this.label = label;
-        }
+        MODEL("模型"), IDLE("待机"), CLICK("交互动作"), GROUP("群舞");
+        final String label;
+        Tab(String label) { this.label = label; }
     }
-
-    /** 一个 NPC 的编辑草稿。{@code original*} 用来判断是否真的改过。 */
     private static final class Draft {
+        final S2CNpcEditorPacket.Entry original;
         final String name;
-        final String originalModelId;
-        final String originalTextureId;
-        final String originalAction;
-        String modelId;
-        String textureId;
-        String action;
+        String model, texture, idle, click;
         boolean selected;
-
-        Draft(S2CNpcEditorPacket.Entry entry) {
-            this.name = entry.name();
-            this.originalModelId = entry.modelId() == null ? "" : entry.modelId();
-            this.originalTextureId = entry.textureId() == null ? "" : entry.textureId();
-            this.originalAction = entry.actionName() == null ? "" : entry.actionName();
-            this.modelId = this.originalModelId;
-            this.textureId = this.originalTextureId;
-            this.action = this.originalAction;
+        Draft(S2CNpcEditorPacket.Entry e) {
+            original = e; name = e.name(); undo();
         }
-
-        boolean isDirty() {
-            return !equal(modelId, originalModelId) || !equal(textureId, originalTextureId)
-                    || !equal(action, originalAction);
-        }
-
-        void revert() {
-            this.modelId = originalModelId;
-            this.textureId = originalTextureId;
-            this.action = originalAction;
-        }
-
-        private static boolean equal(String a, String b) {
-            return (a == null ? "" : a).equals(b == null ? "" : b);
-        }
+        void undo() { model = original.modelId(); texture = original.textureId(); idle = original.actionName(); click = original.clickAction(); }
+        boolean dirty() { return !model.equals(original.modelId()) || !texture.equals(original.textureId())
+                || !idle.equals(original.actionName()) || !click.equals(original.clickAction()); }
     }
-
+    private record Layout(int left, int npcRight, int middle, int previewRight, int choices,
+                          int right, int top, int bottom) { }
     private final List<Draft> drafts = new ArrayList<>();
-    /** 模型库快照，进界面时取一次；模型加载是异步的，翻页时不再反复重排。 */
-    private final List<String> modelIds = new ArrayList<>();
-    /**
-     * 当前聚焦 NPC 所用模型自带动画名。切 NPC 或切模型时重算——动画名属于模型包，NPC 自己没有列表。
-     */
-    private final List<String> animationIds = new ArrayList<>();
-    /** 上一次据此计算动画列表的模型 id，避免每帧重算。 */
-    private String animationSourceModel = "\u0000";
-
+    private final List<String> models = new ArrayList<>(), animations = new ArrayList<>();
+    private final PlayerPreviewEntity preview = new PlayerPreviewEntity();
+    private int focus = -1, npcScroll, choiceScroll, trigger;
     private Tab tab = Tab.MODEL;
-    private int scroll;
-    private int focusedIndex = -1;
-    private String status = "";
-    private int statusColor = 0xFFAAAAAA;
-    private boolean awaitingList;
+    private String previewToken = "", loadingModel = "", animationModel = "", status = "";
+    private int statusColor = 0xFFB7C0CC;
 
-    public NpcEditorScreen() {
-        super(Component.literal("NPC 编辑器"));
+    private NpcEditorScreen(List<S2CNpcEditorPacket.Entry> entries) {
+        super(Component.literal("FancyNpcs / YSM NPC 编辑器"));
+        accept(entries);
     }
-
-    @Override
-    protected void init() {
-        openInstance = this;
-        this.modelIds.clear();
-        this.modelIds.addAll(sortedModelIds());
-        this.awaitingList = true;
-        requestList();
-        rebuildFooter();
+    public static void resetSession() {
+        permissionChecked = false; permissionGranted = false; pendingOpen = false; openInstance = null;
     }
-
-    @Override
-    public void removed() {
-        if (openInstance == this) {
-            openInstance = null;
-        }
-        super.removed();
-    }
-
-    private void requestList() {
-        NetworkHandler.sendToServer(new C2SNpcEditorPacket(C2SNpcEditorPacket.NpcEditorOp.REQUEST_LIST,
-                "", "", "", ""));
-    }
-
-    private List<String> sortedModelIds() {
-        List<String> ids = new ArrayList<>(ClientModelManager.getKnownModelIds());
-        ids.sort(String.CASE_INSENSITIVE_ORDER);
-        return ids;
-    }
-
-    private void rebuildFooter() {
-        clearWidgets();
-        int y = this.height - 32;
-        addRenderableWidget(new FooterButton(this.width / 2 - 110, y, 70, 20,
-                Component.literal("保存"), this::save));
-        addRenderableWidget(new FooterButton(this.width / 2 - 35, y, 70, 20,
-                Component.literal("撤销"), this::undo));
-        addRenderableWidget(new FooterButton(this.width / 2 + 40, y, 70, 20,
-                Component.literal("关闭"), this::close));
-    }
-
-    private void close() {
-        McClient.setScreen(Minecraft.getInstance(), null);
-    }
-
-    private void undo() {
-        for (Draft draft : drafts) {
-            draft.revert();
-        }
-        status = "已撤销全部未保存改动";
-        statusColor = 0xFFAAAAAA;
-    }
-
-    private void save() {
-        int sent = 0;
-        for (Draft draft : drafts) {
-            if (!draft.isDirty()) {
-                continue;
-            }
-            NetworkHandler.sendToServer(new C2SNpcEditorPacket(C2SNpcEditorPacket.NpcEditorOp.EDIT,
-                    draft.name, draft.modelId, draft.textureId, draft.action));
-            sent++;
-        }
-        if (sent == 0) {
-            status = "没有需要保存的改动";
-            statusColor = 0xFFAAAAAA;
+    public static boolean hasNpcEditorPermission() { return permissionChecked && permissionGranted; }
+    public static void requestOpen() {
+        Minecraft mc = Minecraft.getInstance();
+        if (!hasNpcEditorPermission()) {
+            if (mc.player != null) mc.player.sendSystemMessage(Component.literal("需要 openysm.npc.admin 权限"));
             return;
         }
-        status = "已提交 " + sent + " 项改动，等待服务端确认…";
-        statusColor = 0xFFEEEE88;
+        if (openInstance != null || (pendingOpen && System.nanoTime() - openRequestedAt < 10_000_000_000L)) return;
+        pendingOpen = true; openRequestedAt = System.nanoTime(); requestList();
     }
-
-    /** 服务器回来的列表或结果。由 {@code S2CNpcEditorPacket} 在客户端线程调用。 */
+    private static void requestList() {
+        NetworkHandler.sendToServer(new C2SNpcEditorPacket(C2SNpcEditorPacket.NpcEditorOp.REQUEST_LIST, "", "", "", "", ""));
+    }
     public static void onPacket(S2CNpcEditorPacket packet) {
-        NpcEditorScreen screen = openInstance;
-        if (screen == null) {
+        Minecraft mc = Minecraft.getInstance();
+        if (packet.isResult() && packet.getRequestId() == -1) {
+            permissionChecked = true; permissionGranted = packet.isOk();
+            if (!permissionGranted) {
+                pendingOpen = false;
+                if (openInstance != null) { openInstance = null; McClient.setScreen(mc, null); }
+            }
             return;
         }
+        if (openInstance == null && pendingOpen) {
+            pendingOpen = false;
+            if (!packet.isResult()) McClient.setScreen(mc, new NpcEditorScreen(packet.getEntries()));
+            else if (mc.player != null) mc.player.sendSystemMessage(Component.literal(packet.getMessage()));
+            return;
+        }
+        if (openInstance == null) return;
         if (packet.isResult()) {
-            screen.status = packet.isOk() ? ("已保存: " + packet.getMessage())
-                    : ("失败: " + packet.getMessage());
-            screen.statusColor = packet.isOk() ? 0xFF88DD88 : 0xFFDD8888;
-            // 保存成功后重新拉一次，让草稿和真实状态对齐。
-            if (packet.isOk()) {
-                screen.requestList();
-            }
-            return;
-        }
-        screen.awaitingList = false;
-        String keepName = screen.focusedIndex >= 0 && screen.focusedIndex < screen.drafts.size()
-                ? screen.drafts.get(screen.focusedIndex).name : null;
-        screen.drafts.clear();
-        for (S2CNpcEditorPacket.Entry entry : packet.getEntries()) {
-            screen.drafts.add(new Draft(entry));
-        }
-        screen.focusedIndex = -1;
-        if (keepName != null) {
-            for (int i = 0; i < screen.drafts.size(); i++) {
-                if (keepName.equals(screen.drafts.get(i).name)) {
-                    screen.focusedIndex = i;
-                    break;
+            openInstance.status = packet.getMessage();
+            openInstance.statusColor = packet.isOk() ? 0xFF8BE39B : 0xFFFF8888;
+            if (packet.isOk()) requestList();
+        } else openInstance.accept(packet.getEntries());
+    }
+    private void accept(List<S2CNpcEditorPacket.Entry> entries) {
+        String old = focused() == null ? "" : focused().name;
+        List<Draft> previous = new ArrayList<>(drafts);
+        drafts.clear();
+        for (S2CNpcEditorPacket.Entry entry : entries) {
+            Draft updated = new Draft(entry);
+            for (Draft existing : previous) if (existing.name.equals(entry.name())) {
+                updated.selected = existing.selected;
+                if (existing.dirty() && existing.original.nativeSettings().getOrDefault("type", "PLAYER")
+                        .equals(entry.nativeSettings().getOrDefault("type", "PLAYER"))) {
+                    updated.model = existing.model; updated.texture = existing.texture;
+                    updated.idle = existing.idle; updated.click = existing.click;
                 }
+                break;
             }
+            drafts.add(updated);
         }
-        screen.status = "已载入 " + screen.drafts.size() + " 个 NPC";
-        screen.statusColor = 0xFFAAAAAA;
+        focus = -1;
+        for (int i = 0; i < drafts.size(); i++) if (drafts.get(i).name.equals(old)) focus = i;
+        if (focus < 0 && !drafts.isEmpty()) focus = 0;
+        previewToken = ""; animationModel = ""; status = "已载入 " + drafts.size() + " 个 NPC";
     }
-
-    // =====================================================================================
-    // 绘制
-    // =====================================================================================
-
-    @Override
-    public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
-        g.fill(0, 0, this.width, this.height, 0xC0000000);
-
-        int left = PANEL_MARGIN;
-        int right = this.width - PANEL_MARGIN;
-        int top = PANEL_MARGIN;
-
-        g.text(this.font, this.title, left, top, 0xFFFFFFFF, false);
-
-        // 页签
-        int tabX = left;
-        for (Tab candidate : Tab.values()) {
-            boolean active = candidate == tab;
-            int w = this.font.width(candidate.label) + 16;
-            g.fill(tabX, top + 14, tabX + w, top + 34, active ? 0xFF2A5A8A : 0xFF1A1A1A);
-            g.text(this.font, Component.literal(candidate.label), tabX + 8, top + 20,
-                    active ? 0xFFFFFFFF : 0xFFAAAAAA, false);
-            tabX += w + 4;
-        }
-
-        int listTop = top + 40;
-        int listBottom = this.height - 46;
-        g.fill(left, listTop, right, listBottom, 0x80000000);
-
-        int visibleRows = Math.max(1, (listBottom - listTop) / ROW_HEIGHT);
-        int maxScroll = Math.max(0, rowCount() - visibleRows);
-        if (scroll > maxScroll) {
-            scroll = maxScroll;
-        }
-
-        if (awaitingList && drafts.isEmpty()) {
-            g.text(this.font, Component.literal("正在向服务端索取 NPC 列表…"), left + 8, listTop + 8,
-                    0xFFAAAAAA, false);
-        }
-
-        switch (tab) {
-            case MODEL -> renderNpcList(g, left, listTop, right, visibleRows, mouseX, mouseY, true);
-            case ACTION -> {
-                ensureAnimationList();
-                renderNpcList(g, left, listTop, right, visibleRows, mouseX, mouseY, false);
-            }
-            case GROUP -> {
-                ensureAnimationList();
-                renderNpcList(g, left, listTop, right, visibleRows, mouseX, mouseY, false);
-            }
-        }
-
-        // 动作页签的右侧栏放的是动画名，提示放在列表下方，避免和 NPC 行抢位。
-        if (tab == Tab.ACTION) {
-            String hint;
-            if (focused() == null) {
-                hint = "左侧选中一个 NPC，右侧会列出它所用模型自带的动画";
-            } else if (focused().modelId.isBlank()) {
-                hint = "该 NPC 还没有 YSM 模型；先到「模型」页签选一个";
-            } else if (focusedModelPending()) {
-                hint = "模型 " + focused().modelId + " 仍在加载，动画列表稍后出现";
-            } else if (animationIds.isEmpty()) {
-                hint = "模型 " + focused().modelId + " 没有可用的动画";
-            } else {
-                hint = "右侧 " + animationIds.size() + " 个动画，点击即设为该 NPC 的常驻动作";
-            }
-            g.text(this.font, Component.literal(hint), left + 8, listBottom - 12, 0xFFAAAAAA, false);
-        }
-
-        // 底部当前选中项的详情
-        int dy = listBottom + 2;
-        Draft focused = focused();
-        if (focused != null) {
-            String line = "选中: " + focused.name
-                    + "  模型 " + (focused.modelId.isBlank() ? "(无)" : focused.modelId)
-                    + "  材质 " + (focused.textureId.isBlank() ? "(默认)" : focused.textureId)
-                    + "  动作 " + (focused.action.isBlank() ? "(无)" : focused.action);
-            g.text(this.font, Component.literal(line), left, dy, 0xFFDDDDDD, false);
-        }
-        if (!status.isEmpty()) {
-            g.text(this.font, Component.literal(status), left, dy + 11, statusColor, false);
-        }
-
-        super.extractRenderState(g, mouseX, mouseY, partialTick);
+    @Override protected void init() {
+        openInstance = this;
+        models.clear(); models.addAll(ClientModelManager.getKnownModelIds()); models.sort(String.CASE_INSENSITIVE_ORDER); models.addFirst("");
+        clearWidgets();
+        int w = Math.max(45, Math.min(76, (width - 24) / 4)), y = height - 25;
+        addRenderableWidget(new FooterButton(6, y, w, 19, Component.literal("原生设置"), this::openNative));
+        addRenderableWidget(new FooterButton(width - 3 * (w + 4), y, w, 19, Component.literal("保存"), this::save));
+        addRenderableWidget(new FooterButton(width - 2 * (w + 4), y, w, 19, Component.literal("撤销"), () -> {
+            drafts.forEach(Draft::undo); previewToken = ""; animationModel = ""; status = "已撤销未保存修改";
+        }));
+        addRenderableWidget(new FooterButton(width - w - 4, y, w, 19, Component.literal("关闭"), this::onClose));
     }
-
-    private int rowCount() {
-        return Math.max(drafts.size(), rightColumnSize());
-    }
-
-    /** 右侧栏条目数。模型页签是模型库，动作与群组页签是动画名（另加一行「清除动作」）。 */
-    private int rightColumnSize() {
-        return switch (tab) {
-            case MODEL -> modelIds.size();
-            case ACTION, GROUP -> animationIds.size() + (animationIds.isEmpty() ? 0 : 1);
-        };
-    }
-
-    /** 右侧栏第 {@code index} 行的文字；越界返回 null。 */
-    @Nullable
-    private String rightColumnLabel(int index) {
-        if (tab == Tab.MODEL) {
-            return index < modelIds.size() ? modelIds.get(index) : null;
+    @Override public void removed() { if (openInstance == this) openInstance = null; super.removed(); }
+    private void save() {
+        int n = 0;
+        for (Draft d : drafts) if (d.dirty()) {
+            NetworkHandler.sendToServer(new C2SNpcEditorPacket(C2SNpcEditorPacket.NpcEditorOp.EDIT, d.name, d.model, d.texture, d.idle, d.click)); n++;
         }
-        if (animationIds.isEmpty() || index >= animationIds.size() + 1) {
+        status = n == 0 ? "没有未保存的修改" : "正在保存 " + n + " 个 NPC…";
+    }
+    private void openNative() {
+        Draft d = focused();
+        McClient.setScreen(Minecraft.getInstance(), new NpcNativeSettingsScreen(this,
+                d == null ? "" : d.name, d == null ? Map.of() : d.original.nativeSettings(), (key, value) -> {
+            McClient.setScreen(Minecraft.getInstance(), this);
+            NetworkHandler.sendToServer(C2SNpcEditorPacket.configure(key.equals("create") || d == null ? value : d.name, key, value));
+            status = "正在应用原生设置…";
+        }));
+    }
+    private Layout layout() {
+        int left = 6, right = width - 6, available = right - left - 8;
+        int npcRight = left + Math.max(46, available * 22 / 100), middle = npcRight + 4;
+        int previewRight = middle + available * 36 / 100;
+        return new Layout(left, npcRight, middle, previewRight, previewRight + 4, right, 62, height - 43);
+    }
+    private void text(GuiGraphicsExtractor g, String value, int x, int y, int maxWidth, int color) {
+        if (maxWidth <= 0) return;
+        String v = font.plainSubstrByWidth(value, Math.max(0, maxWidth));
+        if (!v.equals(value) && maxWidth > font.width("…")) v = font.plainSubstrByWidth(value, maxWidth - font.width("…")) + "…";
+        g.text(font, Component.literal(v), x, y, color, false);
+    }
+    @Override public void extractRenderState(GuiGraphicsExtractor g, int mx, int my, float partial) {
+        Layout l = layout();
+        g.fill(0, 0, width, height, 0xED151A22);
+        text(g, title.getString(), 7, 7, width - 14, 0xFFFFFFFF);
+        text(g, "Y 选择模型 · Z 选择动作 · 原生设置编辑名称、皮肤和指令", 7, 20, width - 14, 0xFFB3C7D8);
+        int x = 6;
+        for (Tab t : Tab.values()) {
+            int w = (width - 24) / 4;
+            g.fill(x, 34, x + w, 54, tab == t ? 0xFF315F84 : 0xFF28323E);
+            text(g, t.label, x + 6, 40, w - 12, 0xFFFFFFFF); x += w + 4;
+        }
+        panel(g, l.left, l.top, l.npcRight, l.bottom, "NPC");
+        panel(g, l.middle, l.top, l.previewRight, l.bottom, "模型预览");
+        panel(g, l.choices, l.top, l.right, l.bottom, tab == Tab.MODEL ? "模型 / Y 选择" : "动作 / Z 选择");
+        int start = l.top + 20, visible = Math.max(0, (l.bottom - start) / ROW);
+        npcScroll = Math.max(0, Math.min(npcScroll, Math.max(0, drafts.size() - visible)));
+        int count = tab == Tab.MODEL ? models.size() : animations.size() + 1;
+        choiceScroll = Math.max(0, Math.min(choiceScroll, Math.max(0, count - visible)));
+        for (int row = 0; row < visible; row++) {
+            int i = npcScroll + row, y = start + row * ROW;
+            if (i >= drafts.size()) break;
+            Draft d = drafts.get(i);
+            if (i == focus) g.fill(l.left + 1, y, l.npcRight - 1, y + ROW - 1, 0xFF315F84);
+            String display = d.original.nativeSettings().getOrDefault("displayName", "");
+            String visibleName = display.isBlank() ? d.name : display + " (" + d.name + ")";
+            text(g, (tab == Tab.GROUP ? (d.selected ? "[✓] " : "[ ] ") : "") + visibleName,
+                    l.left + 4, y + 3, l.npcRight - l.left - 8, d.dirty() ? 0xFFFFD878 : 0xFFFFFFFF);
+            text(g, label(d.model), l.left + 4, y + 16, l.npcRight - l.left - 8, 0xFFB6C9DB);
+        }
+        Draft d = focused();
+        if (d != null) renderPreview(g, l, d, partial);
+        ensureAnimations();
+        for (int row = 0; row < visible; row++) {
+            int i = choiceScroll + row, y = start + row * ROW;
+            String id = tab == Tab.MODEL ? (i < models.size() ? models.get(i) : null)
+                    : i == 0 ? "" : i - 1 < animations.size() ? animations.get(i - 1) : null;
+            if (id == null) break;
+            if (mx >= l.choices && mx < l.right && my >= y && my < y + ROW)
+                g.fill(l.choices + 1, y, l.right - 1, y + ROW - 1, 0xFF354351);
+            text(g, tab == Tab.MODEL ? label(id) : id.isEmpty() ? "清除动作" : animationLabel(id), l.choices + 5, y + 3, l.right - l.choices - 10, 0xFFFFFFFF);
+            text(g, id, l.choices + 5, y + 16, l.right - l.choices - 10, 0xFF9AAFC2);
+        }
+        text(g, status, 6, height - 38, width - 12, statusColor);
+        super.extractRenderState(g, mx, my, partial);
+    }
+    private void panel(GuiGraphicsExtractor g, int x, int y, int right, int bottom, String heading) {
+        g.fill(x, y, right, bottom, 0xB91D2733); g.fill(x, y, right, y + 17, 0xFF2D3C4D);
+        text(g, heading, x + 4, y + 4, right - x - 8, 0xFFACD9F9);
+    }
+    private void renderPreview(GuiGraphicsExtractor g, Layout l, Draft d, float partial) {
+        int x = l.middle + 4, w = l.previewRight - x - 4, y = l.top + 20;
+        text(g, d.name, x, y, w, 0xFFFFFFFF);
+        text(g, label(d.model), x, y + 13, w, 0xFF8BE39B);
+        ModelAssembly a = preparePreview(d);
+        int bottom = l.bottom - 37, top = y + 28;
+        if (a != null && bottom - top > 12) {
+            int scale = Math.max(4, Math.min((bottom - top) * 45 / 100, w * 45 / 100));
+            ModelPreviewRenderer.submitLivingEntityPreview(g, x, top, l.previewRight - 3, bottom, scale, partial, preview, true, true);
+        }
+        String first = tab == Tab.MODEL ? "Y / 点击：选择模型" : tab == Tab.CLICK ? "触发：" + triggerLabel() + "（点击）" : "Z / 点击：选择动作";
+        text(g, first, x, l.bottom - 32, w, 0xFFFFD878);
+        text(g, tab == Tab.MODEL ? "材质：" + (d.texture.isBlank() ? "默认" : d.texture)
+                : "动作：" + animationLabel(tab == Tab.CLICK ? clickAnimation(d.click) : d.idle), x, l.bottom - 20, w, 0xFFCAD7E1);
+        text(g, tab == Tab.MODEL ? "点击材质切换" : "Z 打开模型自带动作轮盘", x, l.bottom - 9, w, 0xFF98BEDC);
+    }
+    private ModelAssembly preparePreview(Draft d) {
+        if (d.model.isBlank()) return null;
+        ModelAssembly a = ClientModelManager.getModelContext(d.model).orElse(null);
+        if (a == null) {
+            if (!loadingModel.equals(d.model)) { loadingModel = d.model; ClientModelManager.loadCachedModelForPreview(d.model); }
             return null;
         }
-        // 第 0 行固定是「清除」，这样管理员永远有办法把动作去掉，而不是只能换成别的。
-        return index == 0 ? "（清除动作）" : animationIds.get(index - 1);
+        String texture = d.texture.isBlank() ? a.getAnimationBundle().getDefaultTextureName() : d.texture;
+        String token = d.model + "|" + texture;
+        if (!token.equals(previewToken)) {
+            preview.resetModel(); preview.initModelWithTexture(d.model, texture); previewToken = token;
+            preview.getAnimationStateMachine().setCurrentAnimation("idle");
+        }
+        return a;
     }
-
-    /**
-     * 左右两栏共用一个滚动偏移。用一列混合绘制比再开一个面板区域简单，也让滚动只有一个状态。
-     */
-    private void renderNpcList(GuiGraphicsExtractor g, int left, int listTop, int right,
-                               int visibleRows, int mouseX, int mouseY, boolean unusedLegacyFlag) {
-        int split = left + (right - left) * 55 / 100;
-        for (int row = 0; row < visibleRows; row++) {
-            int index = scroll + row;
-            int y = listTop + row * ROW_HEIGHT;
-            if (index < drafts.size()) {
-                Draft draft = drafts.get(index);
-                boolean hovered = mouseY >= y && mouseY < y + ROW_HEIGHT && mouseX < split;
-                int bg = index == focusedIndex ? 0xFF2A5A8A : (hovered ? 0xFF333333 : 0x00000000);
-                if (bg != 0) {
-                    g.fill(left, y, split, y + ROW_HEIGHT, bg);
-                }
-                if (tab == Tab.GROUP && draft.selected) {
-                    g.fill(left, y, left + 3, y + ROW_HEIGHT, 0xFF88CC88);
-                }
-                int color = draft.isDirty() ? 0xFFEEEE88 : 0xFFDDDDDD;
-                g.text(this.font, Component.literal(draft.name), left + 8, y + 6, color, false);
+    private String label(String id) {
+        if (id.isBlank()) return "未设置 YSM 模型";
+        return ClientModelManager.getModelContext(id).map(a -> a.getDisplayName(id)).orElse(id.substring(id.lastIndexOf('/') + 1));
+    }
+    private String animationLabel(String id) {
+        if (id.isBlank()) return "无";
+        Draft d = focused();
+        ModelAssembly a = d == null ? null : ClientModelManager.getModelContext(d.model).orElse(null);
+        if (a != null && a.getModelData().getModelProperties() != null) {
+            var properties = a.getModelData().getModelProperties();
+            String display = properties.getExtraAnimation().get(id);
+            if (display == null) for (var group : properties.getExtraAnimationClassify().values()) {
+                if (group.containsKey(id)) { display = group.get(id); break; }
             }
-            String label = rightColumnLabel(index);
-            if (label != null) {
-                boolean hovered = mouseY >= y && mouseY < y + ROW_HEIGHT && mouseX >= split;
-                int bg = hovered ? 0xFF333333 : 0x00000000;
-                if (bg != 0) {
-                    g.fill(split, y, right, y + ROW_HEIGHT, bg);
-                }
-                Draft focused = focused();
-                boolean inUse;
+            if (display != null && !display.isBlank() && !display.startsWith("#"))
+                return ModelMetadataPresenter.getLocalizedModelString(a, "properties.extra_animation." + id, display);
+        }
+        String key = "gui.yes_steve_model.texture.button." + id.replace(':', '.');
+        return rip.ysm.compat.mc.LegacyFormat.hasTranslation(key) ? Component.translatable(key).getString() : id;
+    }
+    private void ensureAnimations() {
+        Draft d = focused(); if (d == null) return;
+        if (animationModel.equals(d.model)) return;
+        ModelAssembly a = ClientModelManager.getModelContext(d.model).orElse(null); if (a == null) return;
+        java.util.LinkedHashSet<String> choices = new java.util.LinkedHashSet<>();
+        var properties = a.getModelData().getModelProperties();
+        if (properties != null) {
+            choices.addAll(properties.getExtraAnimation().keySet());
+            properties.getExtraAnimationClassify().values().forEach(group -> choices.addAll(group.keySet()));
+        }
+        choices.addAll(a.getAnimationBundle().getMainAnimations().keySet());
+        choices.removeIf(v -> v.startsWith("——") || v.startsWith("#"));
+        animations.clear(); animations.addAll(choices); animationModel = d.model;
+    }
+    private void openModelPicker() {
+        Draft d = focused(); if (d == null) { status = "先选择 NPC；也可在原生设置中新建"; return; }
+        McClient.setScreen(Minecraft.getInstance(), new PlayerModelScreen(value -> {
+            int split = value.indexOf('|'); d.model = split < 0 ? value : value.substring(0, split);
+            d.texture = split < 0 ? "" : value.substring(split + 1); d.idle = ""; d.click = "";
+            previewToken = ""; animationModel = ""; animations.clear(); choiceScroll = 0;
+            McClient.setScreen(Minecraft.getInstance(), this); status = "模型已选，保存后生效";
+        }, this));
+    }
+    private void openWheel() {
+        Draft d = focused(); if (d == null) return;
+        ModelAssembly a = preparePreview(d);
+        if (a == null) { status = "先选择并加载模型"; return; }
+        McClient.setScreen(Minecraft.getInstance(), new ModernAnimationRouletteScreen(d.model, a, preview, this, this::chooseAnimation));
+    }
+    private String triggerLabel() { return trigger == 1 ? "左键" : trigger == 2 ? "任意点击" : "右键"; }
+    private String clickAnimation(String encoded) { int p = encoded.indexOf('|'); return p < 0 ? encoded : encoded.substring(p + 1); }
+    private void chooseAnimation(String id) {
+        if (id.equalsIgnoreCase("stop")) id = "";
+        Draft d = focused(); if (d == null) return;
+        if (tab == Tab.CLICK) d.click = id.isBlank() ? "" : (trigger == 1 ? "LEFT|" : trigger == 2 ? "ANY|" : "RIGHT|") + id;
+        else if (tab == Tab.GROUP) { for (Draft item : drafts) if (item.selected) item.idle = id; }
+        else d.idle = id;
+        status = "动作：" + animationLabel(id) + "，保存后生效";
+    }
+    @Override public boolean mouseClicked(net.minecraft.client.input.MouseButtonEvent e, boolean twice) {
+        if (super.mouseClicked(e, twice)) return true;
+        int x = 6;
+        for (Tab t : Tab.values()) {
+            int w = (width - 24) / 4;
+            if (e.y() >= 34 && e.y() < 54 && e.x() >= x && e.x() < x + w) { tab = t; choiceScroll = 0; return true; }
+            x += w + 4;
+        }
+        Layout l = layout(); int start = l.top + 20;
+        if (e.y() < start || e.y() >= l.bottom) return false;
+        int row = (int) ((e.y() - start) / ROW);
+        if (e.x() >= l.left && e.x() < l.npcRight) {
+            int index = npcScroll + row; if (index >= drafts.size()) return false;
+            focus = index; if (tab == Tab.GROUP) drafts.get(index).selected = !drafts.get(index).selected;
+            String click = focused().click; trigger = click.startsWith("LEFT|") ? 1 : click.startsWith("ANY|") ? 2 : 0;
+            animationModel = ""; animations.clear(); choiceScroll = 0; return true;
+        }
+        if (e.x() >= l.middle && e.x() < l.previewRight) {
+            if (e.y() >= l.bottom - 35) {
                 if (tab == Tab.MODEL) {
-                    inUse = focused != null && label.equals(focused.modelId);
-                } else if (index == 0) {
-                    inUse = focused != null && focused.action.isBlank();
-                } else {
-                    inUse = focused != null && label.equals(focused.action);
+                    if (e.y() < l.bottom - 23) openModelPicker();
+                    else {
+                        Draft d = focused(); ModelAssembly a = d == null ? null : preparePreview(d);
+                        if (a != null) { List<String> keys = a.getAnimationBundle().getTextures().getKeys();
+                            if (!keys.isEmpty()) d.texture = keys.get(Math.floorMod(keys.indexOf(d.texture) + 1, keys.size())); }
+                    }
+                } else if (tab == Tab.CLICK && e.y() < l.bottom - 23) {
+                    trigger = (trigger + 1) % 3;
+                    Draft d = focused();
+                    if (d != null && !d.click.isBlank()) chooseAnimation(clickAnimation(d.click));
                 }
-                g.text(this.font, Component.literal(label), split + 8, y + 6,
-                        inUse ? 0xFF88CC88 : 0xFFCCCCCC, false);
-            }
-        }
-        g.fill(split, listTop, split + 1, listTop + visibleRows * ROW_HEIGHT, 0xFF555555);
-    }
-
-    @Nullable
-    private Draft focused() {
-        return focusedIndex >= 0 && focusedIndex < drafts.size() ? drafts.get(focusedIndex) : null;
-    }
-
-    /**
-     * 右侧栏在「动作」页签下显示的是该 NPC 所挂模型自带的动画名。动画列表来自模型包
-     * （{@code PlayerModelBundle.getMainAnimations()}），所以必须先有模型才能列。
-     *
-     * <p>模型可能是异步加载的：{@code getModelContext} 在没有装配时返回空。这种情况下返回空列表，
-     * 由 {@link #ensureAnimationList()} 在后续帧重试，而不是把「模型没加载」误报成「这个模型没有动画」。</p>
-     */
-    private void ensureAnimationList() {
-        Draft target = focused();
-        String source = target == null ? "" : target.modelId;
-        if (source.equals(this.animationSourceModel)) {
-            return;
-        }
-        this.animationSourceModel = source;
-        this.animationIds.clear();
-        if (source.isBlank()) {
-            return;
-        }
-        ClientModelManager.getModelContext(source).ifPresent(assembly -> {
-            var animations = assembly.getAnimationBundle().getMainAnimations();
-            if (animations == null) {
-                return;
-            }
-            for (String name : animations.keySet()) {
-                if (name != null && !name.isBlank()) {
-                    animationIds.add(name);
-                }
-            }
-            animationIds.sort(String.CASE_INSENSITIVE_ORDER);
-        });
-    }
-
-    /** 该模型是否还等着加载；用于给管理员一条「正在加载」而不是「没有动画」的提示。 */
-    private boolean focusedModelPending() {
-        Draft target = focused();
-        return target != null && !target.modelId.isBlank()
-                && ClientModelManager.getModelContext(target.modelId).isEmpty();
-    }
-
-    // =====================================================================================
-    // 输入
-    // =====================================================================================
-
-    @Override
-    public boolean mouseClicked(net.minecraft.client.input.MouseButtonEvent event, boolean doubleClick) {
-        if (super.mouseClicked(event, doubleClick)) {
-            return true;
-        }
-        int left = PANEL_MARGIN;
-        int right = this.width - PANEL_MARGIN;
-        int top = PANEL_MARGIN;
-        int listTop = top + 40;
-        int listBottom = this.height - 46;
-
-        // 页签
-        int tabX = left;
-        for (Tab candidate : Tab.values()) {
-            int w = this.font.width(candidate.label) + 16;
-            if (event.y() >= top + 14 && event.y() < top + 34 && event.x() >= tabX && event.x() < tabX + w) {
-                tab = candidate;
-                scroll = 0;
+                else openWheel();
                 return true;
             }
-            tabX += w + 4;
         }
-
-        if (event.y() < listTop || event.y() >= listBottom) {
-            return false;
-        }
-        int row = (int) ((event.y() - listTop) / ROW_HEIGHT);
-        int index = scroll + row;
-        int split = left + (right - left) * 55 / 100;
-
-        if (event.x() < split) {
-            if (index >= drafts.size()) {
-                return false;
-            }
-            if (tab == Tab.GROUP) {
-                // 群组页签里点 NPC 是勾选，不是聚焦：多选后一次性套用。
-                Draft draft = drafts.get(index);
-                draft.selected = !draft.selected;
-                focusedIndex = index;
-            } else {
-                focusedIndex = index;
-            }
+        if (e.x() >= l.choices && e.x() < l.right) {
+            Draft d = focused(); if (d == null) return false;
+            int index = choiceScroll + row;
+            if (tab == Tab.MODEL && index < models.size()) { d.model = models.get(index); d.texture = ""; d.idle = ""; d.click = ""; animationModel = ""; animations.clear(); }
+            else if (tab != Tab.MODEL && index <= animations.size()) chooseAnimation(index == 0 ? "" : animations.get(index - 1));
             return true;
         }
-
-        // 右侧栏：模型页签是模型库，动作/群组页签是动画名（第 0 行是「清除动作」）。
-        Draft target = focused();
-        if (target == null) {
-            status = "先在左侧选中一个 NPC";
-            statusColor = 0xFFDD8888;
-            return true;
-        }
-        if (tab == Tab.MODEL) {
-            if (index >= modelIds.size()) {
-                return false;
-            }
-            target.modelId = modelIds.get(index);
-            // 换了模型，之前的动作名多半已经不存在；清掉，避免保存一个模型里没有的动画。
-            target.action = "";
-            animationSourceModel = "\u0000";
-            status = "已选择 " + target.modelId + "（按保存生效）";
-            statusColor = 0xFFEEEE88;
-            return true;
-        }
-        String label = rightColumnLabel(index);
-        if (label == null) {
-            return false;
-        }
-        String newAction = index == 0 ? "" : label;
-        if (tab == Tab.GROUP) {
-            // 群组：套用到所有勾选的 NPC，一次点完整个舞蹈队。
-            int applied = 0;
-            for (Draft draft : drafts) {
-                if (!draft.selected) {
-                    continue;
-                }
-                draft.action = newAction;
-                draft.modelId = target.modelId;
-                draft.textureId = target.textureId;
-                applied++;
-            }
-            if (applied == 0) {
-                status = "先在左侧勾选要一起动作的 NPC（可多选）";
-                statusColor = 0xFFDD8888;
-            } else {
-                status = "已对 " + applied + " 个 NPC 套用"
-                        + (newAction.isEmpty() ? "「清除动作」" : "动作 " + newAction) + "（按保存生效）";
-                statusColor = 0xFFEEEE88;
-            }
-            return true;
-        }
-        target.action = newAction;
-        status = newAction.isEmpty()
-                ? "已清除该 NPC 的动作（按保存生效）"
-                : "已选择动作 " + newAction + "（按保存生效）";
-        statusColor = 0xFFEEEE88;
-        return true;
-    }
-
-    @Override
-    public boolean mouseScrolled(double mouseX, double mouseY, double horizontal, double vertical) {
-        int listTop = PANEL_MARGIN + 40;
-        int listBottom = this.height - 46;
-        int visibleRows = Math.max(1, (listBottom - listTop) / ROW_HEIGHT);
-        int maxScroll = Math.max(0, rowCount() - visibleRows);
-        scroll = Math.max(0, Math.min(maxScroll, scroll - (int) Math.signum(vertical)));
-        return true;
-    }
-
-    /**
-     * Enter / 小键盘 Enter：在动作与群组页签里，把右侧当前高亮之外最常用的操作交给键盘——
-     * 对已勾选的 NPC 应用「清除动作」。鼠标仍是主要入口，这里只是给批量操作留一个快捷键。
-     */
-    @Override
-    public boolean keyPressed(net.minecraft.client.input.KeyEvent event) {
-        if (event.key() == 257 || event.key() == 335) { // Enter / numpad enter
-            if (tab == Tab.ACTION || tab == Tab.GROUP) {
-                Draft target = focused();
-                if (target == null) {
-                    status = "先在左侧选中一个 NPC";
-                    statusColor = 0xFFDD8888;
-                    return true;
-                }
-                target.action = "";
-                status = "已清除该 NPC 的动作（按保存生效）";
-                statusColor = 0xFFEEEE88;
-            }
-            return true;
-        }
-        return super.keyPressed(event);
-    }
-
-    @Override
-    public boolean isPauseScreen() {
         return false;
     }
-
-    /** 供命令层判断用：编辑器只在装有 YSM 的客户端才有意义。 */
-    public static String describe() {
-        return String.format(Locale.ROOT, "NpcEditorScreen(open=%s)", openInstance != null);
+    @Override public boolean mouseScrolled(double x, double y, double h, double v) {
+        Layout l = layout(); if (y < l.top + 20 || y >= l.bottom) return false;
+        int step = (int) Math.signum(v);
+        if (x < l.npcRight) npcScroll = Math.max(0, npcScroll - step);
+        else if (x >= l.choices) choiceScroll = Math.max(0, choiceScroll - step);
+        return true;
     }
+    @Override public boolean keyPressed(net.minecraft.client.input.KeyEvent e) {
+        if (InputUtil.isKeyPressed(e, AnimationRouletteKey.KEY_ROULETTE)) { openWheel(); return true; }
+        if (PlayerModelToggleKey.KEY_MAPPING.matches(e)) { openModelPicker(); return true; }
+        return super.keyPressed(e);
+    }
+    @Nullable private Draft focused() { return focus >= 0 && focus < drafts.size() ? drafts.get(focus) : null; }
+    @Override public boolean isPauseScreen() { return false; }
 }
