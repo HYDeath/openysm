@@ -77,6 +77,10 @@ public final class ModelReviewState {
 
     public static void onInfo(Info value) {
         info = value;
+        // The server pushes the count when an upload arrives or is handled; refresh the list a review screen shows.
+        if (value != null && value.reviewer() && value.pendingTotal() != entries.size()) {
+            requestList();
+        }
         notifyListeners();
     }
 

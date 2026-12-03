@@ -113,7 +113,9 @@ public final class ModelUploadSession {
             return;
         }
         if (status != 0) {
-            s.fail(getRequestErrorText(status) + (message.isEmpty() ? "" : ": " + message));
+            // Quota and form errors come with a full sentence from the server; other codes need the generic text for context.
+            s.fail(message.isEmpty() ? getRequestErrorText(status)
+                    : status == 8 || status == 9 ? message : getRequestErrorText(status) + ": " + message);
             return;
         }
         s.uploadId = uploadId;
@@ -133,7 +135,9 @@ public final class ModelUploadSession {
             s.state = State.COMPLETED;
             s.message = message.isEmpty() ? "已提交，等待管理员审核" : message;
         } else {
-            s.fail(getResponseErrorText(status) + (message.isEmpty() ? "" : ": " + message));
+            // "服务器拒绝了该模型: 服务器已有相同的模型…" and "服务器无法解析该模型: 无法解析该模型" said the same thing twice.
+            String generic = getResponseErrorText(status);
+            s.fail(message.isEmpty() || generic.contains(message) ? generic : status == 6 ? message : generic + ": " + message);
         }
         notifyListeners();
     }

@@ -24,7 +24,7 @@ import java.util.List;
  */
 public class ModelUploadScreen extends Screen implements ModelUploadSession.Listener {
     private static final String OTHER = "其他";
-    private static final int FORM_W = 320;
+    private static final int FORM_W_MAX = 320;
     private static final int LABEL_W = 56;
     private static final int ROW_H = 20;
     private static final int PANEL = 0xF0303030;
@@ -81,7 +81,8 @@ public class ModelUploadScreen extends Screen implements ModelUploadSession.List
             infoLoaded = ModelReviewState.info() != null;
             ModelReviewState.requestInfo();
         }
-        addRenderableWidget(new FlatColorButton(this.width - 70, 10, 60, 18, Component.literal("返回"),
+        // Above the panel (which starts at y >= 21) so it never covers the panel's corner on a short window.
+        addRenderableWidget(new FlatColorButton(this.width - 70, 3, 60, 16, Component.literal("返回"),
                 button -> rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), this.parentScreen)));
         ModelUploadSession session = ModelUploadSession.getInstance();
         if (session != null) {
@@ -103,13 +104,13 @@ public class ModelUploadScreen extends Screen implements ModelUploadSession.List
     }
 
     private void initForm() {
-        int left = (this.width - FORM_W) / 2;
+        int left = (this.width - formW()) / 2;
         int field = left + LABEL_W;
-        int fieldW = FORM_W - LABEL_W;
+        int fieldW = formW() - LABEL_W;
         int y = formTop() + 16;
 
         EditBox name = new EditBox(this.font, field, y, fieldW, 16, Component.literal("模型名"));
-        name.setMaxLength(40);
+        name.setMaxLength(80); // server keeps 40 whole characters; 40 UTF-16 units could split an emoji
         name.setValue(nameValue);
         name.setResponder(v -> nameValue = v);
         addRenderableWidget(name);
@@ -145,7 +146,7 @@ public class ModelUploadScreen extends Screen implements ModelUploadSession.List
             if (isOtherSelected()) {
                 EditBox other = new EditBox(this.font, field, y, fieldW, 16, Component.literal("游戏名"));
                 other.setHint(Component.literal("填写游戏名，例如 原神"));
-                other.setMaxLength(40);
+                other.setMaxLength(80); // server keeps 40 whole characters; 40 UTF-16 units could split an emoji
                 other.setValue(otherGameValue);
                 other.setResponder(v -> otherGameValue = v);
                 addRenderableWidget(other);
@@ -153,7 +154,7 @@ public class ModelUploadScreen extends Screen implements ModelUploadSession.List
             }
             EditBox character = new EditBox(this.font, field, y, fieldW, 16, Component.literal("角色"));
             character.setHint(Component.literal("这个模型是哪个角色，例如 流萤"));
-            character.setMaxLength(40);
+            character.setMaxLength(80); // server keeps 40 whole characters; 40 UTF-16 units could split an emoji
             character.setValue(characterValue);
             character.setResponder(v -> characterValue = v);
             addRenderableWidget(character);
@@ -172,12 +173,17 @@ public class ModelUploadScreen extends Screen implements ModelUploadSession.List
         y += ROW_H + 26;
         buttonsY = y;
 
-        int bw = (FORM_W - 8) / 2;
+        int bw = (formW() - 8) / 2;
         addRenderableWidget(new FooterButton(left, y, bw, 18, Component.literal("提交审核"), this::submit));
         addRenderableWidget(new FooterButton(left + bw + 8, y, bw, 18, Component.literal("重新选择文件"), () -> {
             clearFile();
             init();
         }));
+    }
+
+    /** Up to 320 wide; on a narrow GUI (320 px) it leaves room for the panel frame instead of running off both edges. */
+    private int formW() {
+        return Math.min(FORM_W_MAX, this.width - 28);
     }
 
     private int formTop() {
@@ -354,9 +360,18 @@ public class ModelUploadScreen extends Screen implements ModelUploadSession.List
         g.pose().scale(2.0f, 2.0f);
         g.text(this.font, main, -this.font.width(main) / 2, 0, TEXT, false);
         g.pose().popMatrix();
-        centered(g, "只接受 YSM 格式（.ysm）。上传后需要管理员审核，通过后才会出现在模型库里。", cy + 2, SUB);
-        centered(g, "禁止上传 18+ 内容。", cy + 16, WARN);
-        renderQuota(g, cy + 34);
+        String accept = "只接受 YSM 格式（.ysm）。", review = "上传后需要管理员审核，通过后才会出现在模型库里。";
+        int extra = 0;
+        if (this.font.width(accept + review) > this.width - 16) {
+            // Narrow GUI (e.g. 320 wide): one line would run past both edges.
+            centered(g, accept, cy + 2, SUB);
+            centered(g, review, cy + 13, SUB);
+            extra = 11;
+        } else {
+            centered(g, accept + review, cy + 2, SUB);
+        }
+        centered(g, "禁止上传 18+ 内容。", cy + 16 + extra, WARN);
+        renderQuota(g, cy + 34 + extra);
     }
 
     private void renderQuota(GuiGraphicsExtractor g, int y) {
@@ -374,11 +389,11 @@ public class ModelUploadScreen extends Screen implements ModelUploadSession.List
     }
 
     private void renderForm(GuiGraphicsExtractor g) {
-        int left = (this.width - FORM_W) / 2;
+        int left = (this.width - formW()) / 2;
         int top = formTop();
         int bottom = buttonsY + 18 + 6;
-        g.fill(left - 11, top - 9, left + FORM_W + 11, bottom + 1, PANEL_EDGE);
-        g.fill(left - 10, top - 8, left + FORM_W + 10, bottom, PANEL);
+        g.fill(left - 11, top - 9, left + formW() + 11, bottom + 1, PANEL_EDGE);
+        g.fill(left - 10, top - 8, left + formW() + 10, bottom, PANEL);
         String title = "上传：" + fileName + "（" + ModelUploadSession.formatBytes(fileData.length) + "）";
         g.text(this.font, title, left, top, GOLD, false);
         int y = top + 16 + 4;

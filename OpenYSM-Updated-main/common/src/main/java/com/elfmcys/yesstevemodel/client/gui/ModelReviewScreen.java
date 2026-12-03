@@ -89,14 +89,14 @@ public final class ModelReviewScreen extends Screen {
             if (isOtherSelected()) {
                 EditBox other = new EditBox(font, fx, y, fw, BTN_H, Component.literal("游戏名"));
                 other.setHint(Component.literal("新的游戏分类名"));
-                other.setMaxLength(40);
+                other.setMaxLength(80); // server keeps 40 whole characters; 40 UTF-16 units could split an emoji
                 other.setValue(otherGame);
                 other.setResponder(v -> otherGame = v);
                 addRenderableWidget(other);
                 y += STEP;
             }
             EditBox characterBox = new EditBox(font, fx, y, fw, BTN_H, Component.literal("角色"));
-            characterBox.setMaxLength(40);
+            characterBox.setMaxLength(80); // server keeps 40 whole characters; 40 UTF-16 units could split an emoji
             characterBox.setValue(character);
             characterBox.setResponder(v -> character = v);
             addRenderableWidget(characterBox);
