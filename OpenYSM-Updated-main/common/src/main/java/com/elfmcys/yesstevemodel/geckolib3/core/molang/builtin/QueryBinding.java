@@ -75,9 +75,9 @@ public class QueryBinding extends ContextBinding {
         entityVar("is_in_water", ctx -> ctx.entity().isInWater());
         entityVar("is_in_water_or_rain", ctx -> ctx.entity().isInWaterOrRain());
         entityVar("is_on_fire", ctx -> ctx.entity().isOnFire());
-        entityVar("is_on_ground", ctx -> ctx.entity().onGround());
+        entityVar("is_on_ground", ctx -> com.elfmcys.yesstevemodel.util.EntityGroundUtil.onGround(ctx.entity()));
         entityVar("is_riding", ctx -> ctx.entity().isPassenger());
-        entityVar("is_sneaking", ctx -> ctx.entity().onGround() && ctx.entity().getPose() == Pose.CROUCHING);
+        entityVar("is_sneaking", ctx -> com.elfmcys.yesstevemodel.util.EntityGroundUtil.onGround(ctx.entity()) && ctx.entity().getPose() == Pose.CROUCHING);
         entityVar("is_spectator", ctx -> ctx.entity().isSpectator());
         entityVar("is_sprinting", ctx -> ctx.entity().isSprinting());
         entityVar("is_swimming", ctx -> ctx.entity().isSwimming());
@@ -98,7 +98,7 @@ public class QueryBinding extends ContextBinding {
 
         playerEntityVar("cape_flap_amount", QueryBinding::getCapeFlapAmount);
         playerEntityVar("player_level", QueryBinding::getPlayerLevel);
-        playerEntityVar("is_jumping", ctx -> !isFlying(ctx) && !ctx.entity().isPassenger() && !ctx.entity().onGround() && !ctx.entity().isInWater());
+        playerEntityVar("is_jumping", ctx -> !isFlying(ctx) && !ctx.entity().isPassenger() && !com.elfmcys.yesstevemodel.util.EntityGroundUtil.onGround(ctx.entity()) && !ctx.entity().isInWater());
 
         clientPlayerEntityVar("has_cape", ctx -> hasCape(ctx.entity()));
     }

@@ -100,7 +100,7 @@ public class YSMBinding extends ContextBinding {
         entityVar("sky_light", ctx -> ctx.level().getBrightness(LightLayer.SKY, ctx.entity().blockPosition()));
         entityVar("is_passenger", ctx -> ctx.entity().isPassenger());
         entityVar("is_sleep", ctx -> ctx.entity().getPose() == Pose.SLEEPING);
-        entityVar("is_sneak", ctx -> ctx.entity().onGround() && ctx.entity().getPose() == Pose.CROUCHING);
+        entityVar("is_sneak", ctx -> com.elfmcys.yesstevemodel.util.EntityGroundUtil.onGround(ctx.entity()) && ctx.entity().getPose() == Pose.CROUCHING);
         entityVar("biome_category", ctx -> getBiomeCategory(ctx.entity()));
         entityVar("is_open_air", ctx -> isOpenAir(ctx.entity()));
         entityVar("eye_in_water", ctx -> ctx.entity().isUnderWater());

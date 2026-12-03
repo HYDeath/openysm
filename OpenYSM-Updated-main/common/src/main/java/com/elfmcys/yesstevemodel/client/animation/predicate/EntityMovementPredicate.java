@@ -20,7 +20,7 @@ public class EntityMovementPredicate implements IAnimationPredicate<GeckoVehicle
         if (entity.isInWater()) {
             return IAnimationPredicate.predicate(event, "water");
         }
-        if (entity.onGround()) {
+        if (com.elfmcys.yesstevemodel.util.EntityGroundUtil.onGround(entity)) {
             return IAnimationPredicate.predicate(event, "ground");
         }
         return IAnimationPredicate.predicate(event, "fly");

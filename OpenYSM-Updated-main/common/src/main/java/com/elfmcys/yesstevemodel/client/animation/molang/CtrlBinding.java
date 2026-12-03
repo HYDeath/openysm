@@ -50,13 +50,13 @@ public class CtrlBinding extends ContextBinding {
         registerLivingEntityState("ladder_down", Priority.HIGHEST, entity -> entity.onClimbable() && getVerticalVelocity(entity) < 0.0f);
         registerState("fly", Priority.HIGH, CtrlBinding::isFlying);
         registerLivingEntityState("elytra_fly", Priority.HIGH, entity -> entity.getPose() == Pose.FALL_FLYING && entity.isFallFlying());
-        registerLivingEntityState("swim_stand", Priority.NORMAL, entity -> entity.isInWater() && !entity.onGround());
+        registerLivingEntityState("swim_stand", Priority.NORMAL, entity -> entity.isInWater() && !com.elfmcys.yesstevemodel.util.EntityGroundUtil.onGround(entity));
         registerLivingEntityState("attacked", Priority.NORMAL, entity -> entity.hurtTime > 0);
-        registerLivingEntityState("jump", Priority.NORMAL, entity -> !entity.onGround() && !entity.isInWater());
-        registerLivingEntityState("sneak", Priority.NORMAL, entity -> entity.onGround() && entity.getPose() == Pose.CROUCHING && isWalking(entity));
-        registerLivingEntityState("sneaking", Priority.NORMAL, entity -> entity.onGround() && entity.getPose() == Pose.CROUCHING);
-        registerLivingEntityState("run", Priority.LOWEST, entity -> entity.onGround() && entity.isSprinting());
-        registerLivingEntityState("walk", Priority.LOWEST, entity -> entity.onGround() && isWalking(entity));
+        registerLivingEntityState("jump", Priority.NORMAL, entity -> !com.elfmcys.yesstevemodel.util.EntityGroundUtil.onGround(entity) && !entity.isInWater());
+        registerLivingEntityState("sneak", Priority.NORMAL, entity -> com.elfmcys.yesstevemodel.util.EntityGroundUtil.onGround(entity) && entity.getPose() == Pose.CROUCHING && isWalking(entity));
+        registerLivingEntityState("sneaking", Priority.NORMAL, entity -> com.elfmcys.yesstevemodel.util.EntityGroundUtil.onGround(entity) && entity.getPose() == Pose.CROUCHING);
+        registerLivingEntityState("run", Priority.LOWEST, entity -> com.elfmcys.yesstevemodel.util.EntityGroundUtil.onGround(entity) && entity.isSprinting());
+        registerLivingEntityState("walk", Priority.LOWEST, entity -> com.elfmcys.yesstevemodel.util.EntityGroundUtil.onGround(entity) && isWalking(entity));
         registerLivingEntityState("idle", Priority.LOWEST, entity -> true);
 
         var("playing_extra_animation", CtrlBinding::isPlayingExtraAnimation);
