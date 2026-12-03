@@ -1,5 +1,14 @@
 channel: yes_steve_model:2_6_0
 allow-upload: false
+# Player model upload + admin review (needs allow-upload: true and the updated OpenYSM client).
+# Uploads wait in config/yes_steve_model/review/待审核/ until a player with openysm.review approves them.
+upload:
+  max-bytes: 16777216
+  max-pending-per-player: 3
+  max-private-per-player: 5
+  max-concurrent: 3
+  chunk-size: 30000
+  chunks-per-tick: 2
 relay-model-sync: true
 relay-animation-expression: true
 relay-swing-arm: true

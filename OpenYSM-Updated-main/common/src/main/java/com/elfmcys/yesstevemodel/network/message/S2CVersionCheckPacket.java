@@ -40,6 +40,12 @@ public class S2CVersionCheckPacket {
         if (NetworkHandler.VERSION.equals(message.version)) {
             NetworkHandler.markClientHandshakeComplete();
         }
-        ctx.enqueueWork(() -> NetworkHandler.sendToServer(new C2SVersionCheckPacket()));
+        ctx.enqueueWork(() -> {
+            NetworkHandler.sendToServer(new C2SVersionCheckPacket());
+            if (ClientModelManager.isOysmServer()) {
+                // Tell the OpenYSM bridge this client acks model downloads (packet 77); other servers never see it.
+                NetworkHandler.sendToServer(C2SModelSyncAckPacket.hello());
+            }
+        });
     }
 }

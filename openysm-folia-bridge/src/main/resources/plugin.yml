@@ -8,7 +8,7 @@ author: OpenYSM
 commands:
   openysm:
     description: OpenYSM bridge administration command.
-    usage: /openysm <reload|status>
+    usage: /openysm <reload|status|review|move>
     aliases: [ysmbridge, openysmbridge, oysm]
 permissions:
   openysm.*:
@@ -18,6 +18,14 @@ permissions:
       openysm.admin: true
       openysm.localmodel: true
       openysm.auth.*: true
+      openysm.review: true
+      openysm.upload: true
+  openysm.review:
+    description: Allows reviewing (approving/rejecting) player-uploaded models and seeing pending ones.
+    default: op
+  openysm.upload:
+    description: Allows uploading models for review.
+    default: true
   openysm.admin:
     description: Allows reloading the OpenYSM bridge and checking client status.
     default: op

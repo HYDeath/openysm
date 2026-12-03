@@ -23,6 +23,10 @@ public final class ModelUploadSession {
     private volatile int chunkSize = 32000;
     private volatile int chunksPerTick = 4;
     private volatile int nextOffset = 0;
+    /** Bytes the server confirmed. Sending stays at most UNACKED_WINDOW_CHUNKS chunks ahead of this, so a slow
+     *  connection is not flooded (a long queue would also delay keep-alives and get the player kicked). */
+    private volatile int ackedBytes = 0;
+    private static final int UNACKED_WINDOW_CHUNKS = 4;
     private volatile String message = "";
 
     private ModelUploadSession(String modelId, byte[] data) {
@@ -35,23 +39,27 @@ public final class ModelUploadSession {
         return instance;
     }
 
-    public static synchronized String start(String modelId, byte[] data) {
+    /**
+     * @param visibility 0 = public, 1 = private
+     * @return an error message, or null when the upload started
+     */
+    public static synchronized String start(String modelId, byte[] data, int visibility, String game, String character, boolean noAdultContent) {
         if (instance != null && !instance.isTerminal()) {
-            return "Upload already in progress";
+            return "已有上传正在进行";
         }
         if (data.length == 0) {
-            return "Empty file";
+            return "文件为空";
         }
         if (serverLimitsKnown && data.length > lastMaxTotalBytes) {
-            return "File exceeds server limit (" + formatBytes(lastMaxTotalBytes) + ")";
+            return "文件超过服务器上限（" + formatBytes(lastMaxTotalBytes) + "）";
         }
         if (!isYsmFile(data)) {
-            return "Invalid file type!";
+            return "不是有效的 .ysm 模型文件";
         }
         ModelUploadSession session = new ModelUploadSession(modelId, data);
         instance = session;
         notifyListeners();
-        NetworkHandler.sendToServer(new C2SModelUploadStartPacket(modelId, data.length, session.sha256));
+        NetworkHandler.sendToServer(new C2SModelUploadStartPacket(modelId, data.length, session.sha256, visibility, game, character, noAdultContent));
         return null;
     }
 
@@ -112,7 +120,7 @@ public final class ModelUploadSession {
         s.chunkSize = Math.max(1, chunkSize);
         s.chunksPerTick = Math.max(1, chunksPerTick);
         s.state = State.UPLOADING;
-        s.message = "Uploading…";
+        s.message = "上传中…";
         notifyListeners();
     }
 
@@ -123,10 +131,20 @@ public final class ModelUploadSession {
         }
         if (status == 0) {
             s.state = State.COMPLETED;
-            s.message = "Uploaded as " + modelId;
+            s.message = message.isEmpty() ? "已提交，等待管理员审核" : message;
         } else {
             s.fail(getResponseErrorText(status) + (message.isEmpty() ? "" : ": " + message));
         }
+        notifyListeners();
+    }
+
+    /** Server confirmed {@code received} bytes of upload {@code uploadId}. */
+    public static synchronized void onAck(long uploadId, int received) {
+        ModelUploadSession s = instance;
+        if (s == null || s.uploadId != uploadId || s.state != State.UPLOADING) {
+            return;
+        }
+        s.ackedBytes = Math.max(s.ackedBytes, Math.min(received, s.data.length));
         notifyListeners();
     }
 
@@ -145,40 +163,49 @@ public final class ModelUploadSession {
         }
     }
 
+    /**
+     * Current .ysm files start with BOM + "YSGP"; older YSM exports (format v1/v2) start with "YSGP" + a big-endian
+     * version int. The server reads all three, so accept all three here (same check as the bridge).
+     */
     private static boolean isYsmFile(byte[] data) {
-        byte[] ysmHeader = {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF, 0x59, 0x53, 0x47, 0x50};
-        if (data.length < ysmHeader.length) {
+        if (data.length < 8) {
             return false;
         }
-        for (int i = 0; i < ysmHeader.length; i++) {
-            if (data[i] != ysmHeader[i]) {
-                return false;
-            }
+        if (data[0] == (byte) 0xEF && data[1] == (byte) 0xBB && data[2] == (byte) 0xBF
+                && data[3] == 0x59 && data[4] == 0x53 && data[5] == 0x47 && data[6] == 0x50) {
+            return true;
         }
-        return true;
+        if (data[0] == 0x59 && data[1] == 0x53 && data[2] == 0x47 && data[3] == 0x50) {
+            int version = ((data[4] & 0xFF) << 24) | ((data[5] & 0xFF) << 16) | ((data[6] & 0xFF) << 8) | (data[7] & 0xFF);
+            return version == 1 || version == 2;
+        }
+        return false;
     }
 
     private static String getRequestErrorText(byte status) {
         return switch (status) {
-            case 1 -> "Model ID already exists";
-            case 2 -> "File exceeds server limit";
-            case 3 -> "No upload permission";
-            case 4 -> "Server busy, try again later";
-            case 5 -> "Invalid model ID or hash";
-            case 6 -> "Uploads disabled on server";
-            default -> "error: " + status;
+            case 1 -> "模型名已存在";
+            case 2 -> "文件超过服务器上限";
+            case 3 -> "没有上传权限";
+            case 4 -> "服务器繁忙，请稍后再试";
+            case 5 -> "模型名或校验值无效";
+            case 6 -> "服务器未开启上传";
+            case 7 -> "客户端版本过旧";
+            case 8 -> "已达上传数量上限";
+            case 9 -> "表单未填写完整";
+            default -> "错误：" + status;
         };
     }
 
     private static String getResponseErrorText(byte status) {
         return switch (status) {
-            case 1 -> "Hash mismatch";
-            case 2 -> "Server failed to parse model";
-            case 3 -> "Server storage error";
-            case 4 -> "Session expired";
-            case 5 -> "Incomplete upload";
-            case 6 -> "Server rejected write";
-            default -> "error: " + status;
+            case 1 -> "校验失败，文件在传输中损坏";
+            case 2 -> "服务器无法解析该模型";
+            case 3 -> "服务器保存失败";
+            case 4 -> "上传超时";
+            case 5 -> "上传不完整";
+            case 6 -> "服务器拒绝了该模型";
+            default -> "错误：" + status;
         };
     }
 
@@ -187,15 +214,16 @@ public final class ModelUploadSession {
             return;
         }
         int budget = Math.max(1, chunksPerTick);
-        for (int i = 0; i < budget && nextOffset < data.length; i++) {
+        int window = Math.max(1, UNACKED_WINDOW_CHUNKS) * chunkSize;
+        for (int i = 0; i < budget && nextOffset < data.length && nextOffset - ackedBytes < window; i++) {
             int end = Math.min(nextOffset + chunkSize, data.length);
             byte[] slice = Arrays.copyOfRange(data, nextOffset, end);
             NetworkHandler.sendToServer(new C2SModelUploadChunkPacket(uploadId, nextOffset, slice));
             nextOffset = end;
         }
-        if (nextOffset >= data.length) {
+        if (nextOffset >= data.length && ackedBytes >= data.length) {
             state = State.FINISHING;
-            message = "Verifying…";
+            message = "服务器校验中…";
             NetworkHandler.sendToServer(new C2SModelUploadFinishPacket(uploadId));
         }
         notifyListeners();
@@ -222,8 +250,9 @@ public final class ModelUploadSession {
         return data.length;
     }
 
+    /** Bytes the server has confirmed (what the progress bar shows). */
     public int getSentBytes() {
-        return Math.min(nextOffset, data.length);
+        return Math.min(ackedBytes, data.length);
     }
 
     public String getMessage() {

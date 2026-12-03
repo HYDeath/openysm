@@ -1,26 +1,61 @@
 package com.elfmcys.yesstevemodel.client.gui;
 
 import com.elfmcys.yesstevemodel.client.gui.button.FlatColorButton;
+import com.elfmcys.yesstevemodel.client.upload.ModelReviewState;
 import com.elfmcys.yesstevemodel.client.upload.ModelUploadSession;
-import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.Checkbox;
+import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.util.Util;
+import rip.ysm.gui.components.buttons.FooterButton;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
+/**
+ * Model upload: drop a .ysm file, fill in public/private, game and character, confirm the no-18+
+ * rule, submit. The server keeps the model for admin review (see the OpenYSM Folia bridge).
+ */
 public class ModelUploadScreen extends Screen implements ModelUploadSession.Listener {
+    private static final String OTHER = "其他";
+    private static final int FORM_W = 320;
+    private static final int LABEL_W = 56;
+    private static final int ROW_H = 20;
+    private static final int PANEL = 0xF0303030;
+    private static final int PANEL_EDGE = 0xFF4A4A4A;
+    private static final int TEXT = 0xFFFFFFFF;
+    private static final int SUB = 0xFFAAAAAA;
+    private static final int MUTED = 0xFF777777;
+    private static final int WARN = 0xFFFF7A7A;
+    private static final int OK = 0xFF7BD88F;
+    private static final int GOLD = 0xFFFFC107;
+
     private final Screen parentScreen;
+    private final Runnable reviewListener = this::onReviewStateChanged;
     private long lastFlashTime = 0L;
     private String error = "";
     private float displayedProgress = 0f;
     private float prevProgressTarget = -1f;
+    private boolean infoLoaded;
+
+    // Form state survives widget rebuilds.
+    private byte[] fileData;
+    private String fileName = "";
+    private String nameValue = "";
+    private boolean isPrivate;
+    private int categoryIndex;
+    private String otherGameValue = "";
+    private String characterValue = "";
+    private boolean noAdultContent;
+    /** Y of the checkbox row and of the submit buttons, set by initForm, used by renderForm. */
+    private int checkboxY;
+    private int buttonsY;
 
     public ModelUploadScreen(Screen parent) {
         super(Component.literal("upload"));
@@ -37,18 +72,201 @@ public class ModelUploadScreen extends Screen implements ModelUploadSession.List
     @Override
     public void init() {
         clearWidgets();
+        // init() runs again after every form change; keep a single registration.
+        ModelUploadSession.removeListener(this);
         ModelUploadSession.addListener(this);
-        addRenderableWidget(new FlatColorButton(this.width - 70, 10, 60, 18, Component.literal("Back"), button -> rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), this.parentScreen)));
+        ModelReviewState.removeListener(reviewListener);
+        ModelReviewState.addListener(reviewListener);
+        if (!infoLoaded) {
+            infoLoaded = ModelReviewState.info() != null;
+            ModelReviewState.requestInfo();
+        }
+        addRenderableWidget(new FlatColorButton(this.width - 70, 10, 60, 18, Component.literal("返回"),
+                button -> rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), this.parentScreen)));
+        ModelUploadSession session = ModelUploadSession.getInstance();
+        if (session != null) {
+            if (session.isTerminal()) {
+                int cx = this.width / 2;
+                addRenderableWidget(new FooterButton(cx - 50, this.height / 2 + 50, 100, 18, Component.literal("继续上传"), () -> {
+                    ModelUploadSession.clearIfTerminal();
+                    if (session.getState() == ModelUploadSession.State.COMPLETED) {
+                        clearFile();
+                    }
+                    init();
+                }));
+            }
+            return;
+        }
+        if (fileData != null) {
+            initForm();
+        }
+    }
+
+    private void initForm() {
+        int left = (this.width - FORM_W) / 2;
+        int field = left + LABEL_W;
+        int fieldW = FORM_W - LABEL_W;
+        int y = formTop() + 16;
+
+        EditBox name = new EditBox(this.font, field, y, fieldW, 16, Component.literal("模型名"));
+        name.setMaxLength(40);
+        name.setValue(nameValue);
+        name.setResponder(v -> nameValue = v);
+        addRenderableWidget(name);
+        y += ROW_H;
+
+        int half = (fieldW - 4) / 2;
+        addRenderableWidget(new FooterButton(field, y, half, 16, Component.literal((isPrivate ? "○" : "●") + " 公开"), () -> {
+            isPrivate = false;
+            init();
+        }));
+        addRenderableWidget(new FooterButton(field + half + 4, y, half, 16, Component.literal((isPrivate ? "●" : "○") + " 私人"), () -> {
+            isPrivate = true;
+            init();
+        }));
+        y += ROW_H;
+
+        if (!isPrivate) {
+            List<String> options = categoryOptions();
+            categoryIndex = Math.floorMod(categoryIndex, options.size());
+            addRenderableWidget(new FooterButton(field, y, 18, 16, Component.literal("◀"), () -> {
+                categoryIndex = Math.floorMod(categoryIndex - 1, categoryOptions().size());
+                init();
+            }));
+            addRenderableWidget(new FooterButton(field + 20, y, fieldW - 40, 16, Component.literal(options.get(categoryIndex)), () -> {
+                categoryIndex = Math.floorMod(categoryIndex + 1, categoryOptions().size());
+                init();
+            }));
+            addRenderableWidget(new FooterButton(field + fieldW - 18, y, 18, 16, Component.literal("▶"), () -> {
+                categoryIndex = Math.floorMod(categoryIndex + 1, categoryOptions().size());
+                init();
+            }));
+            y += ROW_H;
+            if (isOtherSelected()) {
+                EditBox other = new EditBox(this.font, field, y, fieldW, 16, Component.literal("游戏名"));
+                other.setHint(Component.literal("填写游戏名，例如 原神"));
+                other.setMaxLength(40);
+                other.setValue(otherGameValue);
+                other.setResponder(v -> otherGameValue = v);
+                addRenderableWidget(other);
+                y += ROW_H;
+            }
+            EditBox character = new EditBox(this.font, field, y, fieldW, 16, Component.literal("角色"));
+            character.setHint(Component.literal("这个模型是哪个角色，例如 流萤"));
+            character.setMaxLength(40);
+            character.setValue(characterValue);
+            character.setResponder(v -> characterValue = v);
+            addRenderableWidget(character);
+            y += ROW_H;
+        } else {
+            y += ROW_H;
+        }
+
+        checkboxY = y;
+        addRenderableWidget(Checkbox.builder(Component.literal("我确认此模型不含 18+ 内容"), this.font)
+                .pos(left, y)
+                .selected(noAdultContent)
+                .onValueChange((cb, value) -> noAdultContent = value)
+                .build());
+        // two text lines (rules, then hint or error) sit between the checkbox and the buttons
+        y += ROW_H + 26;
+        buttonsY = y;
+
+        int bw = (FORM_W - 8) / 2;
+        addRenderableWidget(new FooterButton(left, y, bw, 18, Component.literal("提交审核"), this::submit));
+        addRenderableWidget(new FooterButton(left + bw + 8, y, bw, 18, Component.literal("重新选择文件"), () -> {
+            clearFile();
+            init();
+        }));
+    }
+
+    private int formTop() {
+        // Fits a 240 px tall GUI (small window or large GUI scale) with every row shown.
+        return Math.max(30, this.height / 2 - 100);
+    }
+
+    private List<String> categoryOptions() {
+        List<String> options = new ArrayList<>();
+        ModelReviewState.Info info = ModelReviewState.info();
+        if (info != null) {
+            options.addAll(info.categories());
+        }
+        options.remove(OTHER);
+        options.add(OTHER);
+        return options;
+    }
+
+    private boolean isOtherSelected() {
+        List<String> options = categoryOptions();
+        return options.get(Math.floorMod(categoryIndex, options.size())).equals(OTHER);
+    }
+
+    private void submit() {
+        this.error = "";
+        String name = nameValue.strip();
+        if (name.isEmpty()) {
+            this.error = "请填写模型名";
+            return;
+        }
+        String game = "";
+        String character = "";
+        if (!isPrivate) {
+            List<String> options = categoryOptions();
+            game = isOtherSelected() ? otherGameValue.strip() : options.get(Math.floorMod(categoryIndex, options.size()));
+            character = characterValue.strip();
+            if (game.isEmpty()) {
+                this.error = "请选择或填写游戏";
+                return;
+            }
+            if (character.isEmpty()) {
+                this.error = "请填写角色";
+                return;
+            }
+        }
+        if (!noAdultContent) {
+            this.error = "请勾选确认：不含 18+ 内容";
+            return;
+        }
+        String err = ModelUploadSession.start(name, fileData, isPrivate ? 1 : 0, game, character, true);
+        if (err != null) {
+            this.error = err;
+            return;
+        }
+        init();
+    }
+
+    private void clearFile() {
+        fileData = null;
+        fileName = "";
+        nameValue = "";
+        characterValue = "";
+        otherGameValue = "";
+        noAdultContent = false;
+        error = "";
+    }
+
+    private void onReviewStateChanged() {
+        boolean loaded = ModelReviewState.info() != null;
+        if (loaded != infoLoaded) {
+            infoLoaded = loaded;
+            // Categories just arrived; rebuild so the game picker shows them.
+            Minecraft.getInstance().execute(this::init);
+        }
     }
 
     @Override
     public void removed() {
         ModelUploadSession.removeListener(this);
+        ModelReviewState.removeListener(reviewListener);
         ModelUploadSession.clearIfTerminal();
     }
 
     @Override
     public void onSessionUpdate(ModelUploadSession session) {
+        // Terminal states add the "继续上传" button.
+        if (session != null && session.isTerminal()) {
+            Minecraft.getInstance().execute(this::init);
+        }
     }
 
     @Override
@@ -56,36 +274,36 @@ public class ModelUploadScreen extends Screen implements ModelUploadSession.List
         if (paths.isEmpty()) {
             return;
         }
+        ModelUploadSession existing = ModelUploadSession.getInstance();
+        if (existing != null && !existing.isTerminal()) {
+            this.error = "已有上传正在进行";
+            return;
+        }
         this.error = "";
         this.lastFlashTime = Util.getMillis();
         Path path = paths.get(0);
-        String fileName = path.getFileName().toString();
-        if (!fileName.toLowerCase().endsWith(".ysm")) {
-            this.error = "Invalid file type, expected .ysm";
+        String name = path.getFileName().toString();
+        if (!name.toLowerCase().endsWith(".ysm")) {
+            this.error = "只接受 .ysm 格式的模型文件";
             return;
         }
-        ModelUploadSession existing = ModelUploadSession.getInstance();
-        if (existing != null && !existing.isTerminal()) {
-            this.error = "Upload already in progress";
-            return;
-        }
-        byte[] data;
+        ModelReviewState.Info info = ModelReviewState.info();
         try {
-            data = Files.readAllBytes(path);
+            long size = Files.size(path);
+            int limit = info != null ? info.maxBytes() : ModelUploadSession.getLastMaxTotalBytes();
+            if (size > limit) {
+                this.error = "文件超过上限（" + ModelUploadSession.formatBytes(limit) + "）";
+                return;
+            }
+            this.fileData = Files.readAllBytes(path);
         } catch (IOException e) {
-            this.error = "Failed to read file: " + e.getMessage();
+            this.error = "读取文件失败：" + e.getMessage();
             return;
         }
-        String stem = fileName.substring(0, fileName.length() - 4);
-        String modelId = stem.toLowerCase();
-        if (modelId.isEmpty()) {
-            this.error = "Cannot derive a valid model id from filename: " + stem;
-            return;
-        }
-        String err = ModelUploadSession.start(modelId, data);
-        if (err != null) {
-            this.error = err;
-        }
+        ModelUploadSession.clearIfTerminal();
+        this.fileName = name;
+        this.nameValue = name.substring(0, name.length() - 4);
+        init();
     }
 
     @Override
@@ -107,56 +325,98 @@ public class ModelUploadScreen extends Screen implements ModelUploadSession.List
         drawBorder(g, 0, 0, this.width, this.height, borderWidth, borderColor);
 
         ModelUploadSession session = ModelUploadSession.getInstance();
-        if (session == null) {
-            renderEmptyState(g);
-        } else {
+        if (session != null) {
             renderSessionState(g, session);
+        } else if (fileData != null) {
+            renderForm(g);
+        } else {
+            renderEmptyState(g);
         }
 
-        if (!this.error.isEmpty()) {
-            MutableComponent err = Component.literal(this.error).withStyle(ChatFormatting.RED);
-            int w = this.font.width(err);
-            g.text(this.font, err, (this.width - w) / 2, this.height - 60, 0xFFFFFFFF);
+        // In the form the error replaces the hint line (renderForm); elsewhere it goes near the bottom.
+        if (!this.error.isEmpty() && !(session == null && fileData != null)) {
+            centered(g, this.error, this.height - 40, WARN);
         }
 
         super.extractRenderState(g, mouseX, mouseY, partialTick);
     }
 
-    private void renderEmptyState(GuiGraphicsExtractor guiGraphics) {
-        MutableComponent main = Component.literal("Drag a YSM file into this window").withStyle(ChatFormatting.WHITE);
-        MutableComponent sub = Component.literal("Require standalone ysm model file.").withStyle(ChatFormatting.GRAY);
-        int cx = this.width / 2;
-        int cy = this.height / 2;
-        guiGraphics.pose().pushMatrix();
-        guiGraphics.pose().translate(cx, cy - 14);
-        guiGraphics.pose().scale(2.0f, 2.0f);
-        int mw = this.font.width(main);
-        guiGraphics.text(this.font, main, -mw / 2, 0, 0xFFFFFFFF);
-        guiGraphics.pose().popMatrix();
-        int sw = this.font.width(sub);
-        guiGraphics.text(this.font, sub, cx - sw / 2, cy + 22, 0xFFAAAAAA);
-        if (ModelUploadSession.hasServerLimits()) {
-            MutableComponent limit = Component.literal("Size limit: " + ModelUploadSession.formatBytes(ModelUploadSession.getLastMaxTotalBytes())).withStyle(ChatFormatting.DARK_GRAY);
-            int lw = this.font.width(limit);
-            guiGraphics.text(this.font, limit, cx - lw / 2, cy + 36, 0xFFFFFFFF);
-        }
+    private void centered(GuiGraphicsExtractor g, String text, int y, int color) {
+        g.text(this.font, text, (this.width - this.font.width(text)) / 2, y, color, false);
     }
 
-    private void renderSessionState(GuiGraphicsExtractor guiGraphics, ModelUploadSession session) {
+    private void renderEmptyState(GuiGraphicsExtractor g) {
+        String main = "把 .ysm 模型文件拖进这个窗口";
         int cx = this.width / 2;
         int cy = this.height / 2;
-        ChatFormatting color = switch (session.getState()) {
-            case COMPLETED -> ChatFormatting.GREEN;
-            case FAILED -> ChatFormatting.RED;
-            default -> ChatFormatting.YELLOW;
-        };
-        Component title = Component.literal(session.getMessage()).withStyle(color);
-        int tw = this.font.width(title);
-        guiGraphics.text(this.font, title, cx - tw / 2, cy - 32, 0xFFFFFFFF);
+        g.pose().pushMatrix();
+        g.pose().translate(cx, cy - 30);
+        g.pose().scale(2.0f, 2.0f);
+        g.text(this.font, main, -this.font.width(main) / 2, 0, TEXT, false);
+        g.pose().popMatrix();
+        centered(g, "只接受 YSM 格式（.ysm）。上传后需要管理员审核，通过后才会出现在模型库里。", cy + 2, SUB);
+        centered(g, "禁止上传 18+ 内容。", cy + 16, WARN);
+        renderQuota(g, cy + 34);
+    }
 
-        Component sub = Component.literal(session.getModelId()).withStyle(ChatFormatting.GRAY);
-        int sw = this.font.width(sub);
-        guiGraphics.text(this.font, sub, cx - sw / 2, cy - 16, 0xFFFFFFFF);
+    private void renderQuota(GuiGraphicsExtractor g, int y) {
+        ModelReviewState.Info info = ModelReviewState.info();
+        if (info == null) {
+            if (ModelUploadSession.hasServerLimits()) {
+                centered(g, "单个文件上限：" + ModelUploadSession.formatBytes(ModelUploadSession.getLastMaxTotalBytes()), y, MUTED);
+            }
+            return;
+        }
+        String line = "待审核 " + info.myPending() + "/" + info.maxPending()
+                + " · 私人模型 " + info.myPrivate() + "/" + info.maxPrivate()
+                + " · 单个文件上限 " + ModelUploadSession.formatBytes(info.maxBytes());
+        centered(g, line, y, info.myPending() >= info.maxPending() ? WARN : MUTED);
+    }
+
+    private void renderForm(GuiGraphicsExtractor g) {
+        int left = (this.width - FORM_W) / 2;
+        int top = formTop();
+        int bottom = buttonsY + 18 + 6;
+        g.fill(left - 11, top - 9, left + FORM_W + 11, bottom + 1, PANEL_EDGE);
+        g.fill(left - 10, top - 8, left + FORM_W + 10, bottom, PANEL);
+        String title = "上传：" + fileName + "（" + ModelUploadSession.formatBytes(fileData.length) + "）";
+        g.text(this.font, title, left, top, GOLD, false);
+        int y = top + 16 + 4;
+        g.text(this.font, "模型名", left, y, TEXT, false);
+        y += ROW_H;
+        g.text(this.font, "类型", left, y, TEXT, false);
+        y += ROW_H;
+        if (!isPrivate) {
+            g.text(this.font, "游戏", left, y, TEXT, false);
+            y += ROW_H;
+            if (isOtherSelected()) {
+                g.text(this.font, "游戏名", left, y, TEXT, false);
+                y += ROW_H;
+            }
+            g.text(this.font, "角色", left, y, TEXT, false);
+        } else {
+            g.text(this.font, "私人模型只有你自己能看到和使用（放进你的个人文件夹）。", left, y, SUB, false);
+        }
+        int notes = checkboxY + ROW_H + 4;
+        g.text(this.font, "禁止上传 18+ 内容；所有模型都要经过管理员审核。", left, notes, WARN, false);
+        if (!this.error.isEmpty()) {
+            g.text(this.font, this.error, left, notes + 12, WARN, false);
+        } else if (!isPrivate) {
+            g.text(this.font, "模型会按游戏分类，管理员可能会调整分类。", left, notes + 12, MUTED, false);
+        }
+        renderQuota(g, Math.min(this.height - 10, bottom + 4));
+    }
+
+    private void renderSessionState(GuiGraphicsExtractor g, ModelUploadSession session) {
+        int cx = this.width / 2;
+        int cy = this.height / 2;
+        int color = switch (session.getState()) {
+            case COMPLETED -> OK;
+            case FAILED -> WARN;
+            default -> GOLD;
+        };
+        centered(g, session.getMessage(), cy - 32, color);
+        centered(g, session.getModelId(), cy - 16, SUB);
 
         int barW = 320;
         int barH = 14;
@@ -180,9 +440,9 @@ public class ModelUploadScreen extends Screen implements ModelUploadSession.List
         } else {
             fillColor = 0xFFFFC107;
         }
-        guiGraphics.fill(barX, barY, barX + barW, barY + barH, 0xFF2A2A2A);
+        g.fill(barX, barY, barX + barW, barY + barH, 0xFF2A2A2A);
         if (fillW > 0) {
-            guiGraphics.fill(barX, barY, barX + fillW, barY + barH, fillColor);
+            g.fill(barX, barY, barX + fillW, barY + barH, fillColor);
         }
         if (session.getState() == ModelUploadSession.State.UPLOADING && fillW > 4) {
             long now = Util.getMillis();
@@ -193,17 +453,19 @@ public class ModelUploadScreen extends Screen implements ModelUploadSession.List
             int left = barX + Math.max(0, shimmerX);
             int right = barX + Math.min(fillW, shimmerX + shimmerW);
             if (right > left) {
-                guiGraphics.fill(left, barY + 1, right, barY + barH - 1, 0x55FFFFFF);
+                g.fill(left, barY + 1, right, barY + barH - 1, 0x55FFFFFF);
             }
         }
-        guiGraphics.fill(barX, barY, barX + barW, barY + 1, -1);
-        guiGraphics.fill(barX, barY + barH - 1, barX + barW, barY + barH, -1);
-        guiGraphics.fill(barX, barY, barX + 1, barY + barH, -1);
-        guiGraphics.fill(barX + barW - 1, barY, barX + barW, barY + barH, -1);
+        g.fill(barX, barY, barX + barW, barY + 1, -1);
+        g.fill(barX, barY + barH - 1, barX + barW, barY + barH, -1);
+        g.fill(barX, barY, barX + 1, barY + barH, -1);
+        g.fill(barX + barW - 1, barY, barX + barW, barY + barH, -1);
 
         String stat = ModelUploadSession.formatBytes(session.getSentBytes()) + " / " + ModelUploadSession.formatBytes(session.getTotalBytes());
-        int statW = this.font.width(stat);
-        guiGraphics.text(this.font, stat, cx - statW / 2, barY + barH + 6, 0xFFAAAAAA);
+        centered(g, stat, barY + barH + 6, SUB);
+        if (session.getState() == ModelUploadSession.State.COMPLETED) {
+            centered(g, "审核结果会在聊天栏通知你。", barY + barH + 20, MUTED);
+        }
     }
 
     @Override

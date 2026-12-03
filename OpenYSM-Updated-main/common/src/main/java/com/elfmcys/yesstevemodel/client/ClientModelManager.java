@@ -63,6 +63,8 @@ import java.util.function.Consumer;
 @Environment(EnvType.CLIENT)
 public class ClientModelManager {
     private static int syncStep = 1;
+    /** Model chunk bytes received in the current sync, acked to OpenYSM servers (packet 77). */
+    private static long syncBytesReceived = 0L;
     private static byte[] key1;
     private static byte[] lastKey;
     private static byte[] serverKey;
@@ -394,6 +396,7 @@ public class ClientModelManager {
         byte[] taskClientKey = clientKey;
         String taskFolderName = currentCacheFolderName;
         syncStep = 3;
+        syncBytesReceived = 0L;
 
         modelIndexExecutor.submit(() -> {
             if (!parsedPacks.isEmpty()) {
@@ -556,6 +559,12 @@ public class ClientModelManager {
 
         buf.getRawBuf().readBytes(ctx.fileBuffer, chunkOffset, chunkLength);
         ctx.bytesReceived += chunkLength;
+        syncBytesReceived += chunkLength;
+        if (isOysmServer) {
+            long acked = syncBytesReceived;
+            Minecraft.getInstance().execute(() -> NetworkHandler.sendToServer(
+                    com.elfmcys.yesstevemodel.network.message.C2SModelSyncAckPacket.progress(acked)));
+        }
 
         if (ctx.bytesReceived >= totalSize) {
             byte[] fileBuffer = ctx.fileBuffer;
@@ -1168,6 +1177,7 @@ public class ClientModelManager {
     public static void resetSync() {
         isOysmServer = false;
         allowUpload = false;
+        com.elfmcys.yesstevemodel.client.upload.ModelReviewState.reset();
         processServerData(null);
         NetworkHandler.resetClientHandshake();
         Minecraft.getInstance().execute(() -> {

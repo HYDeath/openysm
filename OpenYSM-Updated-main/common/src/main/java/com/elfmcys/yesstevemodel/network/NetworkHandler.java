@@ -92,6 +92,11 @@ public final class NetworkHandler {
         YSMChannel.register(72, C2SModelUploadChunkPacket.class, C2SModelUploadChunkPacket::encode, C2SModelUploadChunkPacket::decode, C2SModelUploadChunkPacket::handle, PacketDirection.PLAY_TO_SERVER);
         YSMChannel.register(73, C2SModelUploadFinishPacket.class, C2SModelUploadFinishPacket::encode, C2SModelUploadFinishPacket::decode, C2SModelUploadFinishPacket::handle, PacketDirection.PLAY_TO_SERVER);
         YSMChannel.register(74, S2CModelUploadResultPacket.class, S2CModelUploadResultPacket::encode, S2CModelUploadResultPacket::decode, S2CModelUploadResultPacket::handle, PacketDirection.PLAY_TO_CLIENT);
+        // 玩家上传模型的审核流程（OpenYSM Folia bridge 处理）。76 只在回应 75 时下发，旧客户端不会收到。
+        YSMChannel.register(75, C2SModelReviewPacket.class, C2SModelReviewPacket::encode, C2SModelReviewPacket::decode, C2SModelReviewPacket::handle, PacketDirection.PLAY_TO_SERVER);
+        // 模型下载确认（只发给 OpenYSM bridge）：服务端据此控制每个玩家的在途数据量，慢网络也不会被踢。
+        YSMChannel.register(77, C2SModelSyncAckPacket.class, C2SModelSyncAckPacket::encode, C2SModelSyncAckPacket::decode, C2SModelSyncAckPacket::handle, PacketDirection.PLAY_TO_SERVER);
+        YSMChannel.register(76, S2CModelReviewPacket.class, S2CModelReviewPacket::encode, S2CModelReviewPacket::decode, S2CModelReviewPacket::handle, PacketDirection.PLAY_TO_CLIENT);
     }
 
     public static void sendToServer(Object obj) {

@@ -92,6 +92,34 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
 
     private static String currentPath = StringPool.EMPTY;
 
+    /** Reviewer button state; init() rebuilds widgets when the server's answer changes it. */
+    private boolean reviewInfoRequested;
+    private String reviewButtonKey = "";
+    private final Runnable reviewListener = () -> Minecraft.getInstance().execute(this::onReviewStateChanged);
+
+    /** Opens the browser at {@code path} (e.g. "待审核/") the next time it is shown. */
+    public static void openAtFolder(String path) {
+        currentPath = path == null ? StringPool.EMPTY : path;
+        pageIndexMap.removeInt(currentPath);
+    }
+
+    private static String reviewButtonKey() {
+        com.elfmcys.yesstevemodel.client.upload.ModelReviewState.Info info = com.elfmcys.yesstevemodel.client.upload.ModelReviewState.info();
+        return info == null || !info.reviewer() ? "" : "审核 (" + info.pendingTotal() + ")";
+    }
+
+    private void onReviewStateChanged() {
+        if (rip.ysm.compat.mc.McClient.screen(Minecraft.getInstance()) == this && !reviewButtonKey().equals(reviewButtonKey)) {
+            init();
+        }
+    }
+
+    @Override
+    public void removed() {
+        com.elfmcys.yesstevemodel.client.upload.ModelReviewState.removeListener(reviewListener);
+        super.removed();
+    }
+
     static {
         for (int i = 0; i < previewHolders.length; i++) {
             previewHolders[i] = new PlayerPreviewEntity();
@@ -454,8 +482,29 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
             rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ModelUploadScreen(this));
         });
         uploadButton.active = canUpload;
-        uploadButton.setTooltipLines(java.util.Collections.singletonList(Component.literal(canUpload ? "Upload model to server" : "Server has uploads disabled, or this is not an OpenYSM server")));
+        uploadButton.setTooltipLines(java.util.Collections.singletonList(Component.literal(canUpload ? "上传模型（需管理员审核）" : "服务器未开启上传，或不是 OpenYSM 服务器")));
         addRenderableWidget(uploadButton);
+        if (npcModelSelection == null && ClientModelManager.isOysmServer()) {
+            com.elfmcys.yesstevemodel.client.upload.ModelReviewState.removeListener(reviewListener);
+            com.elfmcys.yesstevemodel.client.upload.ModelReviewState.addListener(reviewListener);
+            if (!reviewInfoRequested) {
+                reviewInfoRequested = true;
+                com.elfmcys.yesstevemodel.client.upload.ModelReviewState.requestInfo();
+            }
+            reviewButtonKey = reviewButtonKey();
+            if (!reviewButtonKey.isEmpty()) {
+                // Above the panel when there is room; on short windows (GUI height < 280) that row is off-screen,
+                // so use the empty bottom-left corner of the model grid, left of "Pre Page".
+                boolean roomAbove = this.guiTop - 22 >= 2;
+                int rx = roomAbove ? this.guiLeft + 340 : this.guiLeft + 143;
+                int ry = roomAbove ? this.guiTop - 22 : this.guiTop + 215;
+                int rw = roomAbove ? 80 : 52;
+                int rh = roomAbove ? 18 : 14;
+                addRenderableWidget(new FlatColorButton(rx, ry, rw, rh, Component.literal(reviewButtonKey),
+                        button -> ModelReviewScreen.open(this)))
+                        .setTooltipLines(java.util.Collections.singletonList(Component.literal("审核玩家上传的模型")));
+            }
+        }
         addRenderableWidget(new IconButton(this.guiLeft + 357, this.guiTop + 5, 18, 18, 80, 0, button9 -> {
             rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new OpenModelFolderScreen(this));
         }).setTooltipText("gui.yes_steve_model.open_model_folder.open"));
