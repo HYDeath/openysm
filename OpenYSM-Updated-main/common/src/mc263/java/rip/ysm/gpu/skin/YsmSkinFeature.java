@@ -37,6 +37,14 @@ public final class YsmSkinFeature {
     /** std140 YsmDraw: vec4 Tint, ivec2 OverlayUV, ivec2 LightUV, ivec4 Options. */
     private static final int DRAW_BYTES = 48;
 
+    /**
+     * The OpenGL backend's texel-buffer binding ignores the slice offset (see {@link Renderer#prepare}); Vulkan keeps binding the
+     * slice itself with a base of 0. Decided from the buffer's own class, which names its backend package.
+     */
+    private static boolean bindsWholeTexelBuffer(GpuBufferSlice slice) {
+        return slice.buffer().getClass().getName().contains(".backend.opengl.");
+    }
+
     private YsmSkinFeature() {
     }
 
@@ -119,17 +127,30 @@ public final class YsmSkinFeature {
             }
             bonesData.flip();
 
+            TransientMemory memory = RenderSystem.getDevice().createCommandEncoder().transientMemory();
+            GpuBufferSlice boneSlice = memory.uploadGpu(bonesData, UPLOAD_ALIGNMENT, GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER, bonesData.remaining(), 16L);
+            // The OpenGL backend binds a texel-buffer uniform with glTexBuffer, i.e. the WHOLE buffer from offset 0, and drops the
+            // slice offset. Every draw then read the bones of whatever sat at the start of the transient buffer, so with two or more
+            // models on screen all of them were posed with the first one's skeleton (models drawn inside each other, or garbled).
+            // On OpenGL the shader therefore adds this draw's first texel itself (transient buffers cannot be re-sliced to offset 0).
+            int texelBase = 0;
+            if (boneSlice.offset() != 0L && bindsWholeTexelBuffer(boneSlice)) {
+                long base = boneSlice.offset() / 16L;
+                if (boneSlice.offset() % 16L != 0L || base + (long) bones * 7L > Integer.MAX_VALUE) {
+                    return null;
+                }
+                texelBase = (int) base;
+            }
+
             int color = frame.color;
             ByteBuffer draw = this.drawScratch;
             draw.clear();
             draw.putFloat(((color >> 16) & 255) / 255.0f).putFloat(((color >> 8) & 255) / 255.0f).putFloat((color & 255) / 255.0f).putFloat(((color >>> 24) & 255) / 255.0f);
             draw.putInt(frame.overlay & 0xFFFF).putInt((frame.overlay >>> 16) & 0xFFFF);
             draw.putInt(frame.light & 0xFFFF).putInt((frame.light >>> 16) & 0xFFFF);
-            draw.putInt(Math.max(0, Math.min(submit.textureIndex(), 15))).putInt(submit.hideTranslucent() ? 1 : 0).putInt(0).putInt(0);
+            draw.putInt(Math.max(0, Math.min(submit.textureIndex(), 15))).putInt(submit.hideTranslucent() ? 1 : 0).putInt(texelBase).putInt(0);
             draw.flip();
 
-            TransientMemory memory = RenderSystem.getDevice().createCommandEncoder().transientMemory();
-            GpuBufferSlice boneSlice = memory.uploadGpu(bonesData, UPLOAD_ALIGNMENT, GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER, bonesData.remaining(), 16L);
             GpuBufferSlice drawSlice = memory.uploadGpu(draw, UPLOAD_ALIGNMENT, GpuBuffer.USAGE_UNIFORM, draw.remaining(), DRAW_BYTES);
             return new Prepared(prepared, mesh, boneSlice, drawSlice);
         }

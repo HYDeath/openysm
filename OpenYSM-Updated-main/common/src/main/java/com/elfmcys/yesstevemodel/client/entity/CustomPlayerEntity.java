@@ -98,6 +98,22 @@ public abstract class CustomPlayerEntity extends LivingAnimatable<Player> implem
         }
     }
 
+    /**
+     * When a model finishes loading, {@code refreshModel} applies the pending action in {@link #onModelLoaded} and only then
+     * (re)builds the animation controllers, whose reset() cleared that action again. Anything that arrived while the model was
+     * loading was lost, e.g. an NPC's standing animation for every viewer coming into range. Carry it over the rebuild.
+     */
+    @Override
+    public void initAnimationControllers(@org.jetbrains.annotations.NotNull com.elfmcys.yesstevemodel.geckolib3.geo.render.built.GeoModel model,
+                                         it.unimi.dsi.fastutil.objects.Object2ReferenceMap<String, List<IValue>> events) {
+        String action = currentOrPendingAction();
+        super.initAnimationControllers(model, events);
+        if (action != null && !action.isEmpty() && !"idle".equals(action)) {
+            this.pendingModelSwitchId = null;
+            requestModelSwitch(action);
+        }
+    }
+
     public void requestModelSwitch(String str) {
         if (!isModelReady()) {
             this.pendingModelSwitchId = str;
@@ -109,6 +125,9 @@ public abstract class CustomPlayerEntity extends LivingAnimatable<Player> implem
             this.isModelSwitching = true;
             this.isDisabled = true;
             return;
+        }
+        if (Boolean.getBoolean("ysm.debug.npc")) {
+            com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.info("[YSM][npc] action '{}' not found in the model; switch dropped", str);
         }
         this.isModelSwitching = false;
     }
@@ -127,6 +146,12 @@ public abstract class CustomPlayerEntity extends LivingAnimatable<Player> implem
 
     public String getSelectedModelId() {
         return this.selectedModelId;
+    }
+
+    /** The action playing now, or the one waiting for the model to finish loading; null when there is none. */
+    @Nullable
+    public String currentOrPendingAction() {
+        return this.isModelSwitching ? this.selectedModelId : this.pendingModelSwitchId;
     }
 
     public void clearModelSwitch() {

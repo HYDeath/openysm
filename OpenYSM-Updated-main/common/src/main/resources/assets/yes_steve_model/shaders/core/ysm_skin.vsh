@@ -26,7 +26,8 @@ layout(std140) uniform YsmDraw {
     ivec2 OverlayUV;
     ivec2 LightUV;
     // x = texture index (0..15, clamped), y = 1: skip the quads that need real blending in this texture
-    // (they are drawn by the CPU translucent pass), 0: draw every quad
+    // (they are drawn by the CPU translucent pass), 0: draw every quad,
+    // z = first texel of this draw's bones in BoneData (OpenGL binds the whole buffer and ignores the slice offset)
     ivec4 Options;
 };
 
@@ -40,7 +41,7 @@ layout(location = 6) out vec2 texCoord0;
 void main() {
     int bone = int(BoneIdx & 0xFFFFu);
     uint translucentBits = BoneIdx >> 16;
-    int base = bone * 7;
+    int base = Options.z + bone * 7;
     mat4 boneMat = mat4(texelFetch(BoneData, base), texelFetch(BoneData, base + 1), texelFetch(BoneData, base + 2), texelFetch(BoneData, base + 3));
 
     bool translucentHere = Options.y != 0 && ((translucentBits >> uint(clamp(Options.x, 0, 15))) & 1u) != 0u;

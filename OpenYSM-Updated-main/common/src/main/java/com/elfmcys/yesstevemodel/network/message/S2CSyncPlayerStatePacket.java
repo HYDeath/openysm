@@ -328,6 +328,10 @@ public class S2CSyncPlayerStatePacket {
                     } else {
                         cap.clearModelSwitch();
                     }
+                    if (Boolean.getBoolean("ysm.debug.npc")) {
+                        com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.info("[YSM][npc] action packet: entity={} action='{}' ready={} -> now '{}'",
+                                entity.getId(), message.modelSwitchId, cap.isModelReady(), cap.currentOrPendingAction());
+                    }
                 }
                 if ((message.flags & 4096) != 0) {
                     if (message.isFullSync()) {

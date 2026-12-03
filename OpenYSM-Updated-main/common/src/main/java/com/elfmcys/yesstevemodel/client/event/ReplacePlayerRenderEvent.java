@@ -65,7 +65,8 @@ public class ReplacePlayerRenderEvent {
                 LocalPlayerBodyPolicy.beginEyeBody();
             }
             rip.ysm.render.YsmBufferSource bufferSource = rip.ysm.render.YsmBufferSource.immediate();
-            RenderContext.enter(collector, cameraState);
+            // Glowing players and NPCs: vanilla draws their outline from the submitted model; YSM's geometry has to opt in.
+            RenderContext.enter(collector, cameraState, ModelPreviewRenderer.isPreview() ? 0 : renderState.outlineColor);
             long started = com.elfmcys.yesstevemodel.client.perf.YsmPerf.start();
             long before = com.elfmcys.yesstevemodel.client.perf.YsmPerf.allocated();
             try {

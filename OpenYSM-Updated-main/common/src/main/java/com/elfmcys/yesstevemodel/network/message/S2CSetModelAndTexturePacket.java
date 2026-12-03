@@ -103,9 +103,20 @@ public class S2CSetModelAndTexturePacket {
             if (CLIENT_MODEL_STATE_CACHE.get(entity.getUUID()) != state) {
                 return;
             }
+            // The action may have arrived while the model was still loading (an NPC's standing animation is sent right
+            // after its model). Re-initialising resets it, so a viewer entering range got the plain idle; keep it.
+            String action = capability.currentOrPendingAction();
             capability.initModelWithTexture(state.modelId, state.textureId);
             capability.setForceDisabled(state.disabled);
             S2CSyncPlayerStatePacket.handleCapability(entity, state.entityModelSync, !replay);
+            String after = capability.currentOrPendingAction();
+            if (action != null && !action.isEmpty() && !"idle".equals(action) && (after == null || after.isEmpty() || "idle".equals(after))) {
+                capability.requestModelSwitch(action);
+            }
+            if (Boolean.getBoolean("ysm.debug.npc")) {
+                com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.info("[YSM][npc] model loaded later: entity={} kept '{}' -> now '{}'",
+                        entity.getId(), action, capability.currentOrPendingAction());
+            }
         });
     }
 }

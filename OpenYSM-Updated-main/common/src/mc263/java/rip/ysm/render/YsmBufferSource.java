@@ -151,6 +151,7 @@ public final class YsmBufferSource implements BufferSourceAccessor {
             return;
         }
         NativeModelRenderer.SkinFrame frame = job.frame;
+        submitSkinOutline(collector, job, frame);
         // GPU skinning: persistent vertex buffer + bone texture instead of per-frame vertex emission. Falls through to the CPU replay
         // below whenever the model/render type/context isn't eligible, and permanently once the GPU path has failed.
         boolean gpuOwnsFrame = false;
@@ -170,7 +171,7 @@ public final class YsmBufferSource implements BufferSourceAccessor {
                         // The CPU remainder reads the very same bone data (read-only): two consumers share the frame, the last one to
                         // finish returns it to the pool. The GPU job ignores transFilter.
                         frame.transFilter = tex;
-                        frame.refs = 2;
+                        frame.refs++;
                         submitCpuReplay(collector, job.type, frame);
                     }
                     return;
@@ -186,6 +187,28 @@ public final class YsmBufferSource implements BufferSourceAccessor {
             }
         }
         submitCpuReplay(collector, job.type, frame);
+    }
+
+    /**
+     * Glowing entity: vanilla draws the outline from what is submitted with an outline render type (SubmitNodeCollection routes
+     * those to its outline phase). Replays the same posed frame once more in the outline colour; counts as one more consumer of
+     * the frame. If the outline phase does not run, the frame is simply not pooled again (garbage collected).
+     */
+    private static void submitSkinOutline(SubmitNodeCollector collector, SkinJob job, NativeModelRenderer.SkinFrame frame) {
+        int color = com.elfmcys.yesstevemodel.client.renderer.RenderContext.outlineColor();
+        if (color == 0) {
+            return;
+        }
+        RenderType base = job.opaqueType != null ? job.opaqueType : job.type;
+        RenderType outline = base.isOutline() ? base : base.outline().orElse(null);
+        if (outline == null) {
+            return;
+        }
+        frame.refs++;
+        collector.submitCustomGeometry(EMPTY_POSE, outline, (pose, output) -> {
+            NativeModelRenderer.replayOutline(output, frame, color);
+            releaseFrame(frame);
+        });
     }
 
     private static void submitCpuReplay(SubmitNodeCollector collector, RenderType type, NativeModelRenderer.SkinFrame frame) {
@@ -212,6 +235,15 @@ public final class YsmBufferSource implements BufferSourceAccessor {
             mesh.recycle();
             return;
         }
+        int outlineColor = RenderContext.outlineColor();
+        RenderType outline = outlineColor == 0 || renderType.isOutline() ? null : renderType.outline().orElse(null);
+        if (outline != null) {
+            mesh.refs++;
+            collector.submitCustomGeometry(EMPTY_POSE, outline, (pose, output) -> {
+                replayOutline(output, mesh, outlineColor);
+                mesh.recycle();
+            });
+        }
         collector.submitCustomGeometry(EMPTY_POSE, renderType, (pose, output) -> {
             long started = YsmPerf.start();
             long before = YsmPerf.allocated();
@@ -223,6 +255,22 @@ public final class YsmBufferSource implements BufferSourceAccessor {
             }
             mesh.recycle();
         });
+    }
+
+    /** Positions and UVs of the recorded mesh in one flat colour, for the outline pass. */
+    private static void replayOutline(VertexConsumer output, RecordedMesh mesh, int color) {
+        for (Page page : mesh.pages) {
+            float[] f = page.f;
+            int count = page.count;
+            for (int i = 0; i < count; i++) {
+                int fBase = i * FLOATS;
+                if ((page.n[i * INTS + 3] & FLAG_LINE) != 0) {
+                    continue;
+                }
+                output.addVertex(f[fBase], f[fBase + 1], f[fBase + 2], color, f[fBase + 3], f[fBase + 4],
+                        net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY, 0xF000F0, f[fBase + 7], f[fBase + 8], f[fBase + 9]);
+            }
+        }
     }
 
     private static void replay(VertexConsumer output, RecordedMesh mesh) {
@@ -381,8 +429,14 @@ public final class YsmBufferSource implements BufferSourceAccessor {
     private static final class RecordedMesh {
         final List<Page> pages = new ArrayList<>(2);
         int total;
+        /** Consumers still to replay this mesh (the normal pass, plus the outline pass of a glowing entity). */
+        int refs = 1;
 
         void recycle() {
+            if (--refs > 0) {
+                return;
+            }
+            refs = 1;
             ArrayDeque<Page> done = DONE_PAGES.get();
             for (Page page : pages) {
                 done.addFirst(page);

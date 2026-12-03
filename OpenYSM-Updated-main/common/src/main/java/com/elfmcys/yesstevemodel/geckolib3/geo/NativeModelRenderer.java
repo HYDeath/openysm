@@ -161,6 +161,15 @@ public class NativeModelRenderer {
         return true;
     }
 
+    /** The frame's full model in one flat colour at full light, for the entity outline (glowing) pass. */
+    public static int replayOutline(VertexConsumer consumer, SkinFrame frame, int color) {
+        if (frame == null || frame.mesh == null || frame.mesh.fastState != 1) {
+            return 0;
+        }
+        return emitBones(consumer, frame.mesh, frame.visible, frame.mats, frame.norms, frame.mask, color, 0xF000F0,
+                net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY, frame.doubleSided, -1);
+    }
+
     public static int replay(VertexConsumer consumer, SkinFrame frame) {
         if (frame == null || frame.mesh == null || frame.mesh.fastState != 1) {
             return 0;
