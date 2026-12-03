@@ -65,6 +65,10 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
 
     /** Cap for one UTF field read off the wire. Model ids are short; this only stops a corrupt frame. */
     private static final int MAX_UTF_BYTES = 16384;
+    /** Above this many NPCs the shared option lists are sent once, not per NPC (see sendNpcList). */
+    private static final int SHARE_OPTIONS_ABOVE = 200;
+    private static final java.util.Set<String> SHARED_OPTION_KEYS = java.util.Set.of(
+            "typeOptions", "glowingColorOptions", "visibilityOptions", "actionTypes", "actionTriggers", "capabilities");
 
     private boolean folia;
     private NpcBridge npcBridge;
@@ -299,6 +303,11 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
         writeVarInt(out, M2P_NPC_LIST);
         writeVarInt(out, requestId);
         writeVarInt(out, npcs.size());
+        // Option lists that are identical for every NPC (all entity types, colours, action types…) are a few hundred bytes to
+        // several KB per entry; with ~500 NPCs they pushed the list past the 1 MiB plugin-message limit and the editor could not
+        // open. Large lists carry them only in the first entry; the client (2.6.6.18 from 2026-12) fills the rest in.
+        boolean shareOptions = npcs.size() > SHARE_OPTIONS_ABOVE;
+        boolean first = true;
         for (NpcBridge.NpcModel model : npcs) {
             writeUtf(out, model.name() == null ? "" : model.name());
             writeUtf(out, model.modelId() == null ? "" : model.modelId());
@@ -307,6 +316,11 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
             writeUtf(out, model.clickAction() == null ? "" : model.clickAction());
             writeVarInt(out, model.entityId());
             Map<String, String> settings = npcBridge.nativeSettings(model.name());
+            if (shareOptions && !first) {
+                settings = new java.util.LinkedHashMap<>(settings);
+                settings.keySet().removeAll(SHARED_OPTION_KEYS);
+            }
+            first = false;
             writeVarInt(out, settings.size());
             settings.forEach((key, value) -> { writeUtf(out, key); writeUtf(out, value); });
             if (out.size() > org.bukkit.plugin.messaging.Messenger.MAX_MESSAGE_SIZE) {

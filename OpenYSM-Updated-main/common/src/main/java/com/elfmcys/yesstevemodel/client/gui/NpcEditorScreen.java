@@ -164,6 +164,9 @@ public final class NpcEditorScreen extends Screen {
         List<Draft> previous = new ArrayList<>(drafts);
         drafts.clear();
         for (S2CNpcEditorPacket.Entry entry : entries) {
+            entry.nativeSettings().forEach((k, v) -> { if (SHARED_KEYS.contains(k)) sharedSettings.put(k, v); });
+        }
+        for (S2CNpcEditorPacket.Entry entry : entries) {
             Draft updated = new Draft(entry);
             for (Draft existing : previous) if (existing.name.equals(entry.name())) {
                 updated.selected = existing.selected;
@@ -198,8 +201,23 @@ public final class NpcEditorScreen extends Screen {
 
     @Nullable
     private Map<String, String> settingsOf(String name) {
-        for (Draft d : drafts) if (d.name.equals(name)) return d.original.nativeSettings();
+        for (Draft d : drafts) if (d.name.equals(name)) return withShared(d.original.nativeSettings());
         return null;
+    }
+
+    /**
+     * Option lists that are the same for every NPC. A server with many NPCs sends them only once (in the first entry) to keep
+     * the list under the 1 MiB plugin-message limit; every NPC's settings page still needs them.
+     */
+    private static final java.util.Set<String> SHARED_KEYS = java.util.Set.of(
+            "typeOptions", "glowingColorOptions", "visibilityOptions", "actionTypes", "actionTriggers", "capabilities");
+    private final Map<String, String> sharedSettings = new java.util.HashMap<>();
+
+    private Map<String, String> withShared(Map<String, String> own) {
+        if (sharedSettings.isEmpty() || own.keySet().containsAll(sharedSettings.keySet())) return own;
+        Map<String, String> merged = new java.util.LinkedHashMap<>(sharedSettings);
+        merged.putAll(own);
+        return merged;
     }
 
     private void setStatus(String text, int color) { status = text == null ? "" : text; statusColor = color; }
@@ -321,7 +339,7 @@ public final class NpcEditorScreen extends Screen {
         Draft d = focused();
         String npc = d == null ? "" : d.name;
         McClient.setScreen(Minecraft.getInstance(), new NpcNativeSettingsScreen(this, npc,
-                d == null ? Map.of() : d.original.nativeSettings(), category,
+                d == null ? withShared(Map.of()) : withShared(d.original.nativeSettings()), category,
                 (key, value) -> submitNative(npc, key, value)));
     }
 
