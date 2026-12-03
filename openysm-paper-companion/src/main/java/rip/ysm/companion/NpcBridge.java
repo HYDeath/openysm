@@ -212,7 +212,7 @@ final class NpcBridge implements Listener {
             Object data = npcGetData.invoke(npc);
             updateClickAction(data, value == null ? "" : value);
         } catch (ReflectiveOperationException | RuntimeException e) {
-            logger.fine("[OpenYSM] click action attribute failed: " + e);
+            logger.warning("[OpenYSM] click action attribute failed: " + e);
         }
     }
 
@@ -235,6 +235,12 @@ final class NpcBridge implements Listener {
             case "ANY", "ANY_CLICK" -> "ANY_CLICK";
             default -> "RIGHT_CLICK";
         };
+        // This runs whenever the attribute is (re)applied, not only on a real change. Removing and re-adding the action every
+        // time moved it to the end of the list with order 0, so the native action page kept reshuffling. Leave it alone when the
+        // list already holds exactly the wanted binding.
+        if (clickActionAlreadyIs(data, triggerName, animationName)) {
+            return;
+        }
         for (Object trigger : (Object[]) actionTriggerClass.getEnumConstants()) {
             npcDataRemoveAction.invoke(data, trigger, clickActionInstance);
         }
@@ -245,6 +251,30 @@ final class NpcBridge implements Listener {
         if (trigger != null) {
             npcDataAddAction.invoke(data, trigger, 0, clickActionInstance, animationName);
         }
+    }
+
+    /** True when the native actions hold exactly one YSM click action, on {@code triggerName} with {@code animationName}. */
+    private boolean clickActionAlreadyIs(Object data, String triggerName, String animationName) throws ReflectiveOperationException {
+        if (npcDataGetActions == null || !(npcDataGetActions.invoke(data) instanceof Map<?, ?> all)) {
+            return false;
+        }
+        int matches = 0;
+        for (Map.Entry<?, ?> entry : all.entrySet()) {
+            if (!(entry.getValue() instanceof List<?> list)) {
+                continue;
+            }
+            for (Object item : list) {
+                if (item == null || item.getClass().getMethod("action").invoke(item) != clickActionInstance) {
+                    continue;
+                }
+                Object value = item.getClass().getMethod("value").invoke(item);
+                if (!String.valueOf(entry.getKey()).equals(triggerName) || !animationName.equals(value)) {
+                    return false;
+                }
+                matches++;
+            }
+        }
+        return animationName.isBlank() ? matches == 0 : matches == 1;
     }
 
     private String readClickAction(Object data) throws ReflectiveOperationException {

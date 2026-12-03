@@ -1052,8 +1052,13 @@ public final class OpenYSMVelocityBridge {
             }
             case BridgeProtocol.M2P_NPC_CLEAR -> {
                 int entityId = YsmWire.readVarInt(data, offset);
-                if (entityId >= 0) {
-                    npcStates.remove(npcKey(server, entityId));
+                if (entityId >= 0 && npcStates.remove(npcKey(server, entityId)) != null) {
+                    // The NPC lost its YSM model (or the entity is gone). Viewers must drop the model now: otherwise they keep
+                    // drawing it, and the client's per-UUID state cache even restores it when they re-track the NPC.
+                    byte[] clear = YsmWire.wrap(buildNpcModelClearPacket(entityId));
+                    for (Player viewer : server.getPlayersConnected()) {
+                        sendYsm(viewer, clear);
+                    }
                 }
             }
             case BridgeProtocol.M2P_NPC_VIEW -> {
@@ -1090,12 +1095,58 @@ public final class OpenYSMVelocityBridge {
                 }
                 // Deliberately not written into npcStates and not broadcast: this is one viewer's click.
                 sendYsm(viewer, YsmWire.wrap(buildPlayerAnimationState(entityId, actionName)));
+                scheduleNpcIdleRestore(server, viewer, entityId, actionName);
             }
             case BridgeProtocol.M2P_NPC_LIST -> handleNpcList(server, data, offset);
             case BridgeProtocol.M2P_NPC_EDIT_RESULT -> handleNpcEditResult(server, data, offset);
             default -> {
             }
         }
+    }
+
+    /** How long an NPC click animation is shown when neither its model nor the built-in default model knows its length. */
+    private static final float NPC_CLICK_FALLBACK_SECONDS = 3.0f;
+
+    /** Latest click per viewer and NPC, so an older click's timer cannot cut a newer click short. */
+    private final Map<String, Long> npcClickTokens = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong npcClickSeq = new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * A click animation plays once: after its length, put the viewer's copy of the NPC back on the NPC's own standing
+     * action. Without this a looping emote kept playing for that viewer until they re-tracked the NPC, and a one-shot emote
+     * fell back to the plain idle instead of the configured one. Length: the NPC model's, else the built-in default
+     * model's, else {@link #NPC_CLICK_FALLBACK_SECONDS}.
+     */
+    private void scheduleNpcIdleRestore(RegisteredServer server, Player viewer, int entityId, String actionName) {
+        String key = npcKey(server, entityId);
+        NpcState npc = npcStates.get(key);
+        ModelIndex.AnimationCatalog catalog = npc == null || modelIndex == null ? null : modelIndex.animationCatalog(npc.modelId);
+        if (npc == null) {
+            return;
+        }
+        Float seconds = catalog == null ? null : catalog.length(actionName);
+        if (seconds == null && modelIndex != null) {
+            // Models without their own extraN play the built-in default model's ones on the client.
+            ModelIndex.AnimationCatalog builtIn = modelIndex.animationCatalog("default");
+            seconds = builtIn == null ? null : builtIn.length(actionName);
+        }
+        if (seconds == null || seconds <= 0.0f) {
+            seconds = NPC_CLICK_FALLBACK_SECONDS;
+        }
+        long delay = Math.max(250L, Math.min(60_000L, (long) (seconds * 1000.0f)));
+        String tokenKey = viewer.getUniqueId() + "|" + key;
+        long token = npcClickSeq.incrementAndGet();
+        npcClickTokens.put(tokenKey, token);
+        scheduler.schedule(() -> {
+            if (!npcClickTokens.remove(tokenKey, token) || !viewer.isActive()) {
+                return;
+            }
+            NpcState now = npcStates.get(key);
+            if (now != null) {
+                // An empty key clears the action, which shows the plain idle.
+                sendYsm(viewer, YsmWire.wrap(buildPlayerAnimationState(entityId, now.actionName)));
+            }
+        }, delay, java.util.concurrent.TimeUnit.MILLISECONDS);
     }
 
     private int trackNpcRequest(Player owner, RegisteredServer backend) {
@@ -2265,6 +2316,22 @@ public final class OpenYSMVelocityBridge {
         YsmWire.writeUtf(out, modelId);
         YsmWire.writeUtf(out, textureId);
         out.write(0);
+        YsmWire.writeVarInt(out, entityId);
+        YsmWire.writeShort(out, 1);
+        return out.toByteArray();
+    }
+
+    /**
+     * A set-model packet with the "disabled" flag: the client stops drawing a YSM model for this entity and falls back to the
+     * vanilla skin. The model id only has to be a valid one; the default model is used.
+     */
+    private byte[] buildNpcModelClearPacket(int entityId) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(BridgeProtocol.S2C_SET_MODEL);
+        YsmWire.writeVarInt(out, entityId);
+        YsmWire.writeUtf(out, defaultModelId);
+        YsmWire.writeUtf(out, defaultTextureId);
+        out.write(1);
         YsmWire.writeVarInt(out, entityId);
         YsmWire.writeShort(out, 1);
         return out.toByteArray();

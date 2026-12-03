@@ -66,7 +66,7 @@ import java.util.zip.ZipInputStream;
 final class ModelIndex {
 
     /** Bump when the remembered data (hashes, catalog contents) would be computed differently. */
-    private static final int MEMO_SCHEMA = 2;
+    private static final int MEMO_SCHEMA = 4;
     private static final long PARSE_PAUSE_MILLIS = 2L;
 
     record ServerModelEntry(String modelId, long hash1, long hash2, boolean customSkin, boolean auth) {
@@ -95,6 +95,13 @@ final class ModelIndex {
         final Map<String, List<String>> classifiedAnimations = new HashMap<>();
         /** animation name -> YSM loop mode (0 once, 1 loop, 2 default, 3 hold on last frame), when known */
         final Map<String, Integer> loopModes = new HashMap<>();
+        /** animation name -> length in seconds, when known */
+        final Map<String, Float> lengths = new HashMap<>();
+
+        /** Length in seconds, or null when unknown. */
+        Float length(String animation) {
+            return lengths.get(animation);
+        }
 
         String resolve(String category, int index) {
             List<String> list = classifiedAnimations.get(category);
@@ -574,19 +581,26 @@ final class ModelIndex {
         if (raw.mainEntity == null) {
             return;
         }
-        RawYsmModel.RawAnimationFile extra = raw.mainEntity.animationFiles.get("extra");
-        RawYsmModel.RawAnimationFile main = raw.mainEntity.animationFiles.get("main");
-        Set<String> names = new HashSet<>(catalog.defaultAnimations);
-        for (List<String> list : catalog.classifiedAnimations.values()) {
-            names.addAll(list);
-        }
-        for (String name : names) {
-            RawYsmModel.RawAnimation animation = extra != null ? extra.animations.get(name) : null;
-            if (animation == null && main != null) {
-                animation = main.animations.get(name);
+        // Every animation of the model, not only the ones the wheel lists: an NPC click or idle can name any of them
+        // (old models keep extra0..extra7 in the files without listing them). "extra" wins over "main" for the same name.
+        for (String file : new String[]{"main", "extra"}) {
+            RawYsmModel.RawAnimationFile animations = raw.mainEntity.animationFiles.get(file);
+            if (animations == null || animations.animations == null) {
+                continue;
             }
-            if (animation != null) {
-                catalog.loopModes.put(name, animation.loopMode);
+            for (Map.Entry<String, RawYsmModel.RawAnimation> entry : animations.animations.entrySet()) {
+                RawYsmModel.RawAnimation animation = entry.getValue();
+                // Item/mod/state variants (tac:…, use_mainhand:eat, …$mod:item) are never wheel or click animations, and
+                // a big library has hundreds of them per model; keep the remembered catalog small.
+                if (animation == null || entry.getKey().indexOf(':') >= 0 || entry.getKey().indexOf('$') >= 0) {
+                    continue;
+                }
+                catalog.loopModes.put(entry.getKey(), animation.loopMode);
+                if (animation.length > 0.0f && Float.isFinite(animation.length)) {
+                    catalog.lengths.put(entry.getKey(), animation.length);
+                } else {
+                    catalog.lengths.remove(entry.getKey());
+                }
             }
         }
     }
@@ -692,6 +706,11 @@ final class ModelIndex {
                     for (Map.Entry<String, JsonElement> lm : c.getAsJsonObject("loops").entrySet()) {
                         catalog.loopModes.put(lm.getKey(), lm.getValue().getAsInt());
                     }
+                    if (c.has("lengths")) {
+                        for (Map.Entry<String, JsonElement> len : c.getAsJsonObject("lengths").entrySet()) {
+                            catalog.lengths.put(len.getKey(), len.getValue().getAsFloat());
+                        }
+                    }
                 }
                 loadedMemo.put(e.getKey(), new Remembered(o.get("mtime").getAsLong(), o.get("size").getAsLong(),
                         Long.parseUnsignedLong(o.get("h1").getAsString(), 16), Long.parseUnsignedLong(o.get("h2").getAsString(), 16),
@@ -737,6 +756,11 @@ final class ModelIndex {
                         loops.addProperty(lm.getKey(), lm.getValue());
                     }
                     c.add("loops", loops);
+                    JsonObject lengths = new JsonObject();
+                    for (Map.Entry<String, Float> len : r.catalog().lengths.entrySet()) {
+                        lengths.addProperty(len.getKey(), len.getValue());
+                    }
+                    c.add("lengths", lengths);
                     o.add("catalog", c);
                 }
                 entries.add(e.getKey(), o);

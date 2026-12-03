@@ -10,6 +10,7 @@ import de.oliver.fancynpcs.api.actions.NpcAction;
 import de.oliver.fancynpcs.api.events.NpcCreateEvent;
 import de.oliver.fancynpcs.api.events.NpcModifyEvent;
 import de.oliver.fancynpcs.api.events.NpcRemoveEvent;
+import de.oliver.fancynpcs.api.skins.SkinData;
 import de.oliver.fancynpcs.api.utils.NpcEquipmentSlot;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
@@ -34,6 +35,9 @@ final class NpcNativeEditor {
             "need_permission", "need_item", "block_until_done", "execute_random_action",
             "send_to_server", "player_command", "console_command", "ysm_action_once");
 
+    /** Extra CONFIGURE keys this companion understands; the client shows their rows only when listed here. */
+    private static final String CAPABILITIES = "skinSlim|equipment.clearAll|action.set|action.moveUp|action.moveDown|rotate|center|fix";
+
     private NpcNativeEditor() {}
 
     static Map<String, String> snapshot(Object handle) {
@@ -42,6 +46,8 @@ final class NpcNativeEditor {
         Map<String, String> out = new LinkedHashMap<>();
         put(out, "displayName", d.getDisplayName());
         put(out, "skin", d.getSkinData() == null ? "" : d.getSkinData().getIdentifier());
+        put(out, "skinSlim", d.getSkinData() != null && d.getSkinData().getVariant() == SkinData.SkinVariant.SLIM);
+        put(out, "capabilities", CAPABILITIES);
         put(out, "mirrorSkin", d.isMirrorSkin());
         put(out, "showInTab", d.isShowInTab());
         put(out, "turnToPlayer", d.isTurnToPlayer());
@@ -125,6 +131,43 @@ final class NpcNativeEditor {
                     change(player, npc, NpcModifyEvent.NpcModification.SKIN, value);
                     if (value.equals("@none")) d.setSkinData(null); else d.setSkin(value);
                     d.setMirrorSkin(false); recreate = true;
+                }
+                case "skinSlim" -> {
+                    permission(player, "skin"); requirePlayerType(d);
+                    boolean slim = bool(value);
+                    if (d.getSkinData() == null || d.getSkinData().getIdentifier() == null || d.getSkinData().getIdentifier().isBlank())
+                        throw new IllegalArgumentException("请先设置原生皮肤");
+                    change(player, npc, NpcModifyEvent.NpcModification.SKIN, d.getSkinData().getIdentifier());
+                    d.setSkin(d.getSkinData().getIdentifier(), slim ? SkinData.SkinVariant.SLIM : SkinData.SkinVariant.AUTO);
+                    recreate = true;
+                }
+                case "equipment.clearAll" -> {
+                    permission(player, "equipment.clear"); confirm(value);
+                    for (NpcEquipmentSlot slot : NpcEquipmentSlot.values())
+                        change(player, npc, NpcModifyEvent.NpcModification.EQUIPMENT, new Object[]{slot, new ItemStack(Material.AIR)});
+                    d.getEquipment().clear();
+                }
+                case "rotate" -> {
+                    permission(player, "rotate");
+                    String[] p = value.split("\\|", -1);
+                    if (p.length != 2) throw new IllegalArgumentException("朝向格式：yaw|pitch");
+                    if (d.getLocation() == null) throw new IllegalArgumentException("NPC 没有有效位置");
+                    Location rotated = d.getLocation().clone();
+                    rotated.setYaw(number(p[0], -360, 360)); rotated.setPitch(number(p[1], -90, 90));
+                    change(player, npc, NpcModifyEvent.NpcModification.LOCATION, rotated);
+                    d.setLocation(rotated);
+                }
+                case "center" -> {
+                    permission(player, "center");
+                    if (d.getLocation() == null) throw new IllegalArgumentException("NPC 没有有效位置");
+                    Location centered = d.getLocation().clone();
+                    centered.setX(centered.getBlockX() + 0.5); centered.setZ(centered.getBlockZ() + 0.5);
+                    change(player, npc, NpcModifyEvent.NpcModification.LOCATION, centered);
+                    d.setLocation(centered);
+                }
+                case "fix" -> {
+                    permission(player, "fix");
+                    recreate = true;
                 }
                 case "mirrorSkin" -> {
                     permission(player, "skin"); requirePlayerType(d);
@@ -297,33 +340,32 @@ final class NpcNativeEditor {
 
     private static void action(Player player, Npc npc, String key, String value) {
         String[] parts = key.split("\\.");
-        if (parts.length != 3) throw new IllegalArgumentException("动作键格式应为 action.add/remove/clear.TRIGGER");
+        if (parts.length != 3) throw new IllegalArgumentException("动作键格式应为 action.add/set/moveUp/moveDown/remove/clear.TRIGGER");
         ActionTrigger trigger = ActionTrigger.valueOf(parts[2].toUpperCase(Locale.ROOT));
         List<NpcAction.NpcActionData> actions = new ArrayList<>(npc.getData().getActions(trigger));
         switch (parts[1]) {
             case "add" -> {
                 permission(player, "action.add");
                 if (actions.size() >= 32) throw new IllegalArgumentException("每个触发器最多 32 个动作");
+                actions.add(newAction(player, npc, trigger, value, actions.size() + 1));
+            }
+            case "set" -> {
+                permission(player, "action.set");
                 int separator = value.indexOf('|');
-                String type = separator < 0 ? value : value.substring(0, separator);
-                String argument = separator < 0 ? "" : value.substring(separator + 1);
-                if (!SAFE_ACTIONS.contains(type)) throw new IllegalArgumentException("此动作类型不允许从 GUI 配置");
-                if (!player.hasPermission("fancynpcs.command.npc.action.add.*") && !player.hasPermission("fancynpcs.command.npc.action.add." + type))
-                    throw new IllegalArgumentException("没有添加此动作的权限");
-                NpcAction action = api().getActionManager().getActionByName(type);
-                if (action == null || action.requiresValue() && argument.isBlank()) throw new IllegalArgumentException("动作类型或参数无效");
-                // wait accepts integer seconds upstream; keep malformed values out of its executor.
-                if (type.equals("wait")) integer(argument, 0, 3600);
-                if (type.equals("ysm_action_once")) {
-                    requirePlayerType(npc.getData());
-                    if (trigger == ActionTrigger.CUSTOM || trigger.name().length() + 1 + argument.length() > 128 || argument.contains("|"))
-                        throw new IllegalArgumentException("YSM 点击动作仅支持左右/任意点击，名称不可过长或含 | ");
-                    // Model page and native action page share one authoritative click binding.
-                    NpcAttribute binding = api().getAttributeManager().getAttributeByName(EntityType.PLAYER, NpcBridge.CLICK_ACTION_ATTRIBUTE_NAME);
-                    if (binding == null) throw new IllegalArgumentException("YSM 点击动作属性未就绪");
-                    npc.getData().addAttribute(binding, trigger.name() + "|" + argument);
-                }
-                actions.add(new NpcAction.NpcActionData(actions.size() + 1, action, argument));
+                if (separator < 0) throw new IllegalArgumentException("格式：序号|类型|参数");
+                int index = integer(value.substring(0, separator), 1, actions.size());
+                NpcAction.NpcActionData old = actions.get(index - 1);
+                NpcAction.NpcActionData replacement = newAction(player, npc, trigger, value.substring(separator + 1), index);
+                if (old.action().getName().equals("ysm_action_once") && !replacement.action().getName().equals("ysm_action_once"))
+                    removeClickBinding(npc, trigger);
+                actions.set(index - 1, replacement);
+            }
+            case "moveUp", "moveDown" -> {
+                permission(player, parts[1].equals("moveUp") ? "action.move_up" : "action.move_down");
+                int index = integer(value, 1, actions.size());
+                int other = parts[1].equals("moveUp") ? index - 2 : index;
+                if (other < 0 || other >= actions.size()) throw new IllegalArgumentException("已经在" + (other < 0 ? "最前" : "最后"));
+                java.util.Collections.swap(actions, index - 1, other);
             }
             case "remove" -> {
                 permission(player, "action.remove"); int index = integer(value, 1, actions.size());
@@ -342,6 +384,30 @@ final class NpcNativeEditor {
             ordered.add(new NpcAction.NpcActionData(i + 1, a.action(), a.value()));
         }
         npc.getData().setActions(trigger, ordered);
+    }
+
+    /** Validates "type|argument" for one trigger and builds the action (shared by add and set). */
+    private static NpcAction.NpcActionData newAction(Player player, Npc npc, ActionTrigger trigger, String value, int order) {
+        int separator = value.indexOf('|');
+        String type = separator < 0 ? value : value.substring(0, separator);
+        String argument = separator < 0 ? "" : value.substring(separator + 1);
+        if (!SAFE_ACTIONS.contains(type)) throw new IllegalArgumentException("此动作类型不允许从 GUI 配置");
+        if (!player.hasPermission("fancynpcs.command.npc.action.add.*") && !player.hasPermission("fancynpcs.command.npc.action.add." + type))
+            throw new IllegalArgumentException("没有添加此动作的权限");
+        NpcAction action = api().getActionManager().getActionByName(type);
+        if (action == null || action.requiresValue() && argument.isBlank()) throw new IllegalArgumentException("动作类型或参数无效");
+        // wait accepts integer seconds upstream; keep malformed values out of its executor.
+        if (type.equals("wait")) integer(argument, 0, 3600);
+        if (type.equals("ysm_action_once")) {
+            requirePlayerType(npc.getData());
+            if (trigger == ActionTrigger.CUSTOM || trigger.name().length() + 1 + argument.length() > 128 || argument.contains("|"))
+                throw new IllegalArgumentException("YSM 点击动作仅支持左右/任意点击，名称不可过长或含 | ");
+            // Model page and native action page share one authoritative click binding.
+            NpcAttribute binding = api().getAttributeManager().getAttributeByName(EntityType.PLAYER, NpcBridge.CLICK_ACTION_ATTRIBUTE_NAME);
+            if (binding == null) throw new IllegalArgumentException("YSM 点击动作属性未就绪");
+            npc.getData().addAttribute(binding, trigger.name() + "|" + argument);
+        }
+        return new NpcAction.NpcActionData(order, action, argument);
     }
 
     private static void removeClickBinding(Npc npc, ActionTrigger trigger) {
