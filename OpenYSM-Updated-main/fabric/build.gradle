@@ -32,11 +32,11 @@ dependencies {
     compileOnly "net.fabricmc.fabric-api:fabric-api:$rootProject.fabric_api_version"
 
     if (rootProject.ext.mc_target == '26.1.2') {
-        compileOnly files('E:/开发项目/瑶光/1/architectury-19.0.2-fabric.jar')
+        compileOnly files(rootProject.ext.architectury1902Jar)
     } else {
         compileOnly "dev.architectury:architectury-fabric:$rootProject.architectury_api_version"
     }
-    compileOnly files('C:/gbuild/openysm-maven/sbm-buffer-api.jar')
+    compileOnly files("${rootProject.ext.openysmMaven}/sbm-buffer-api.jar")
 
     // loom-no-remap tries to nest ImageStream twice. The 26.1.2 release jar copies it in shadowJar instead.
     if (rootProject.ext.mc_target != '26.1.2') {

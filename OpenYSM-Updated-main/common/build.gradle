@@ -15,11 +15,11 @@ dependencies {
 
     // Architectury API common artifact.
     if (rootProject.ext.mc_target == '26.1.2') {
-        compileOnly files('E:/开发项目/瑶光/1/architectury-19.0.2-fabric.jar')
+        compileOnly files(rootProject.ext.architectury1902Jar)
     } else {
         compileOnly "dev.architectury:architectury-fabric:$rootProject.architectury_api_version"
     }
-    compileOnly files('C:/gbuild/openysm-maven/sbm-buffer-api.jar')
+    compileOnly files("${rootProject.ext.openysmMaven}/sbm-buffer-api.jar")
 
     // Cardinal Components — common 需要在编译期看到 ComponentKey/EntityComponentInitializer 等接口。
     compileOnly "org.ladysnake.cardinal-components-api:cardinal-components-base:$rootProject.cardinal_components_version"

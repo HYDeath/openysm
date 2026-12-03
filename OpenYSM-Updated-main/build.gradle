@@ -7,7 +7,7 @@ buildscript {
         mavenCentral()
     }
     dependencies {
-        classpath files('E:/开发项目/瑶光/1/architectury-api-1.21.11/gradle/architectury-loom-1.14.10001.jar')
+        classpath files("${rootDir}/../architectury-api-1.21.11/gradle/architectury-loom-1.14.10001.jar")
         classpath 'dev.architectury:architectury-loom:1.14.473'
     }
 }
@@ -22,6 +22,22 @@ if (mcTarget != '26.3' && mcTarget != '26.1.2') {
     throw new GradleException("mc_target must be 26.3 or 26.1.2, was ${mcTarget}")
 }
 ext.mc_target = mcTarget
+
+// Portable build inputs (macOS handoff). Each can be overridden with -P<name>=... or the listed env var.
+//   ysmTaczBuildRoot  / YSM_TACZ_BUILD_ROOT  -> ASCII build output root (default ~/.cache/ysm-tacz-build)
+//   openysmMaven      / OPENYSM_MAVEN        -> handoff build-deps/openysm-maven
+//   architectury1902Jar / ARCHITECTURY_1902_JAR -> architectury-19.0.2-fabric.jar for -Pmc_target=26.1.2
+// Defaults: the original Windows layout when it is there (C:/gbuild, the jar next to this folder), else the macOS handoff layout.
+def handoffRoot = file("${rootDir}/../../..")
+def firstExisting = { List<String> candidates -> candidates.find { new File(it).exists() } ?: candidates.last() }
+def windows = System.getProperty('os.name').toLowerCase().contains('windows')
+ext.ysmTaczBuildRoot = (findProperty('ysmTaczBuildRoot') ?: System.getenv('YSM_TACZ_BUILD_ROOT')
+        ?: (windows ? 'C:/gbuild' : "${System.getProperty('user.home')}/.cache/ysm-tacz-build")).toString()
+ext.openysmMaven = (findProperty('openysmMaven') ?: System.getenv('OPENYSM_MAVEN')
+        ?: firstExisting(['C:/gbuild/openysm-maven', new File(handoffRoot, 'build-deps/openysm-maven').path])).toString()
+ext.architectury1902Jar = (findProperty('architectury1902Jar') ?: System.getenv('ARCHITECTURY_1902_JAR')
+        ?: firstExisting([new File(rootDir, '../architectury-19.0.2-fabric.jar').path,
+                          new File(handoffRoot, 'build-deps/architectury-19.0.2-fabric.jar').path])).toString()
 if (mcTarget == '26.1.2') {
     ext.minecraft_version = '26.1.2'
     ext.fabric_loader_version = '0.19.2'
@@ -48,7 +64,7 @@ subprojects {
     apply plugin: 'maven-publish'
 
     // Worker argfiles break when the build directory contains non-ASCII characters.
-    def buildRoot = rootProject.ext.mc_target == '26.1.2' ? 'C:/gbuild/openysm-mc261' : 'C:/gbuild/openysm'
+    def buildRoot = "${rootProject.ext.ysmTaczBuildRoot}/" + (rootProject.ext.mc_target == '26.1.2' ? 'openysm-mc261' : 'openysm')
     layout.buildDirectory = file("${buildRoot}/${project.name}")
 
     def overlayDir = project.file(rootProject.ext.mc_target == '26.1.2' ? 'src/mc261/java' : 'src/mc263/java')
@@ -65,7 +81,7 @@ subprojects {
         if (rootProject.ext.mc_target != '26.1.2') {
             exclusiveContent {
                 forRepository {
-                    maven { url = uri('C:/gbuild/openysm-maven') }
+                    maven { url = uri(rootProject.ext.openysmMaven) }
                 }
                 filter {
                     includeModule('net.fabricmc', 'intermediary')
@@ -74,7 +90,7 @@ subprojects {
         }
         flatDir {
             dirs rootProject.file('libs')
-            dirs file('E:/开发项目/瑶光/1/OpenYSM-Updated-main')
+            dirs rootProject.projectDir
         }
         maven {
             name = "Modrinth"
@@ -114,7 +130,7 @@ subprojects {
     dependencies {
         minecraft "com.mojang:minecraft:$rootProject.minecraft_version"
         if (rootProject.ext.mc_target != '26.1.2') {
-            mappings files('C:/gbuild/openysm-maven/identity-mappings-26.3.jar')
+            mappings files("${rootProject.ext.openysmMaven}/identity-mappings-26.3.jar")
         }
     }
 
