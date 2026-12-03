@@ -245,10 +245,7 @@ final class ModelUploadService {
         boolean isPrivate = visibility == 1;
         String name = sanitizeName(requestedName);
         String cleanGame = resolveCategory(game);
-        String cleanCharacter = character.strip();
-        if (cleanCharacter.length() > MAX_NAME_LENGTH) {
-            cleanCharacter = cleanCharacter.substring(0, MAX_NAME_LENGTH);
-        }
+        String cleanCharacter = cleanText(character, MAX_NAME_LENGTH);
         if (!isPrivate && (cleanGame.isEmpty() || cleanCharacter.isEmpty())) {
             sendStart(player, 0L, START_BAD_FORM, "公开模型需要填写游戏和角色");
             return;
@@ -283,11 +280,12 @@ final class ModelUploadService {
             return;
         }
         if (length < 0 || length > inner.length - offset[0] || chunkOffset != session.received
-                || chunkOffset + length > session.data.length) {
+                || chunkOffset + length > session.total) {
             sessions.remove(player.getUniqueId());
             sendResult(player, uploadId, RESULT_INCOMPLETE, "", "分片顺序错误，请重新上传");
             return;
         }
+        session.ensureCapacity(chunkOffset + length);
         System.arraycopy(inner, offset[0], session.data, chunkOffset, length);
         session.received += length;
         session.lastActivity = System.currentTimeMillis();
@@ -308,7 +306,7 @@ final class ModelUploadService {
             return;
         }
         sessions.remove(player.getUniqueId());
-        if (session.received != session.data.length) {
+        if (session.received != session.total || session.data.length != session.total) {
             sendResult(player, uploadId, RESULT_INCOMPLETE, "", "");
             return;
         }
@@ -431,7 +429,7 @@ final class ModelUploadService {
             return "模型文件已丢失，已移除该提交";
         }
         String game = gameOverride.isBlank() ? s.game : resolveCategory(gameOverride);
-        String character = characterOverride.isBlank() ? s.character : characterOverride.strip();
+        String character = characterOverride.isBlank() ? s.character : cleanText(characterOverride, MAX_NAME_LENGTH);
         Path base = s.isPrivate ? AUTH_DIR : CUSTOM_DIR;
         String folder = s.isPrivate ? s.uploaderName : game;
         if (folder.isEmpty() || folder.equals(PENDING_FOLDER)) {
@@ -483,7 +481,8 @@ final class ModelUploadService {
         } catch (IOException e) {
             plugin.getLogger().warning("Failed to delete rejected model " + s.file + ": " + e.getMessage());
         }
-        String why = reason.isBlank() ? "" : "原因：" + reason.strip();
+        reason = cleanText(reason, 200);
+        String why = reason.isBlank() ? "" : "原因：" + reason;
         notifyPlayer(s.uploaderUuid, "你的模型 " + s.name + " 未通过审核，已删除。" + why);
         save();
         plugin.getLogger().info("Model upload " + id + " rejected by " + reviewer + (why.isEmpty() ? "" : " (" + reason.strip() + ")"));
@@ -771,6 +770,23 @@ final class ModelUploadService {
         return id;
     }
 
+    /**
+     * Free text shown to players and stored in uploads.json: drops control characters (newlines included), legacy '§' colour
+     * codes and unpaired surrogates, and cuts at {@code maxCodePoints} whole characters. Cutting by UTF-16 units used to split
+     * an emoji, and the leftover half could not be written as UTF-8, so every later save of uploads.json failed.
+     */
+    static String cleanText(String value, int maxCodePoints) {
+        if (value == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        value.strip().codePoints()
+                .filter(cp -> !Character.isISOControl(cp) && cp != '\u00A7' && !(cp >= 0xD800 && cp <= 0xDFFF))
+                .limit(maxCodePoints)
+                .forEach(sb::appendCodePoint);
+        return sb.toString().strip();
+    }
+
     /** Keeps letters (any script), digits, '_' and '-'; spaces become '_'. Never empty for a model name. */
     static String sanitizeName(String value) {
         if (value == null) {
@@ -916,7 +932,9 @@ final class ModelUploadService {
     private static final class UploadSession {
         final long uploadId;
         final String name;
-        final byte[] data;
+        /** Declared size. The buffer grows with the chunks that actually arrive, so a start packet alone costs nothing. */
+        final int total;
+        byte[] data;
         final String sha256;
         final boolean isPrivate;
         final String game;
@@ -927,11 +945,23 @@ final class ModelUploadService {
         UploadSession(long uploadId, String name, int totalBytes, String sha256, boolean isPrivate, String game, String character) {
             this.uploadId = uploadId;
             this.name = name.isEmpty() ? "model" : name;
-            this.data = new byte[totalBytes];
+            this.total = totalBytes;
+            this.data = new byte[Math.min(totalBytes, 64 * 1024)];
             this.sha256 = sha256;
             this.isPrivate = isPrivate;
             this.game = game;
             this.character = character;
+        }
+
+        void ensureCapacity(int needed) {
+            if (needed <= data.length) {
+                return;
+            }
+            int capacity = data.length;
+            while (capacity < needed) {
+                capacity = (int) Math.min((long) total, Math.max(1024L, capacity * 2L));
+            }
+            data = java.util.Arrays.copyOf(data, capacity);
         }
     }
 
