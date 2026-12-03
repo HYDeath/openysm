@@ -301,6 +301,7 @@ public final class NpcNativeSettingsScreen extends Screen {
 
     @Nullable
     private static String checkName(String v) {
+        if (v.length() > 64) return "内部名最长 64 个字符";
         return v.matches("[A-Za-z0-9_-]{1,64}") ? null : "内部名只能包含字母、数字、_ 和 -";
     }
 
@@ -403,6 +404,18 @@ public final class NpcNativeSettingsScreen extends Screen {
             setFocused(valueBox);
         }
         syncEditBar();
+        if (autoCreate) {
+            autoCreate = false;
+            for (Row row : rows) if (row.key.equals("create")) { startEdit(row); break; }
+        }
+    }
+
+    private boolean autoCreate;
+
+    /** Opened from the editor's 新建 NPC: go straight to typing the new NPC's name (Enter creates it). */
+    NpcNativeSettingsScreen startCreating() {
+        autoCreate = true;
+        return this;
     }
 
     private void syncEditBar() {
@@ -593,7 +606,8 @@ public final class NpcNativeSettingsScreen extends Screen {
         } else {
             text(g, font, "编辑「" + editing.label + "」", rowLeft + 2, barY - 11, rowRight - rowLeft - 4, INFO);
         }
-        text(g, font, status, panelLeft + 2, panelBottom - 34, panelRight - panelLeft - 4, statusColor);
+        // Same left edge as the rows, the hint and the edit bar (with vertical tabs the panel edge is further left).
+        text(g, font, status, rowLeft + 2, panelBottom - 34, rowRight - rowLeft - 4, statusColor);
         super.extractRenderState(g, hx, hy, partial);
         if (picking != null) renderPicker(g, mx, my, partial);
     }

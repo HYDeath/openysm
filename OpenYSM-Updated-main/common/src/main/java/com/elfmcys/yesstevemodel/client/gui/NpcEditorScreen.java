@@ -88,6 +88,9 @@ public final class NpcEditorScreen extends Screen {
     private final Map<FooterButton, Tab> contextButtons = new LinkedHashMap<>();
     private final PlayerPreviewEntity preview = new PlayerPreviewEntity();
     private int focus = -1, npcScroll, choiceScroll, trigger;
+    /** Scroll the NPC list to the focused NPC on the next frame (after create / copy). */
+    private boolean revealFocus;
+    private String pendingFocusNote = "";
     private Tab tab = Tab.MODEL;
     private String previewToken = "", loadingModel = "", animationModel = "", status = "", pendingFocus = "";
     private String npcQuery = "", choiceQuery = "";
@@ -183,8 +186,10 @@ public final class NpcEditorScreen extends Screen {
         if (want.equals(pendingFocus) && !pendingFocus.isEmpty()) {
             pendingFocus = "";
             // A just created / copied NPC must be visible in the list it is focused in.
-            npcQuery = ""; npcScroll = 0;
+            npcQuery = ""; npcScroll = 0; revealFocus = true;
             if (npcSearch != null) npcSearch.setValue("");
+            // The server only answers "已保存"; say what happened and which NPC is now selected.
+            setStatus(pendingFocusNote + want, OK);
         }
         focus = -1;
         for (int i = 0; i < drafts.size(); i++) if (drafts.get(i).name.equals(want)) focus = i;
@@ -260,7 +265,7 @@ public final class NpcEditorScreen extends Screen {
 
         int y = height - 24, gap = 4, w = Math.max(44, Math.min(78, (width - 12 - 5 * gap - 8) / 6));
         addRenderableWidget(new FooterButton(6, y, w, BTN_H + 1, Component.literal("原生设置"), () -> openNative(NpcNativeSettingsScreen.CATEGORY_BASIC)));
-        addRenderableWidget(new FooterButton(6 + w + gap, y, w, BTN_H + 1, Component.literal("新建 NPC"), () -> openNative(NpcNativeSettingsScreen.CATEGORY_MANAGE)));
+        addRenderableWidget(new FooterButton(6 + w + gap, y, w, BTN_H + 1, Component.literal("新建 NPC"), () -> openNative(NpcNativeSettingsScreen.CATEGORY_MANAGE, true)));
         int x = width - 6 - 4 * w - 3 * gap;
         btnUndoOne = addRenderableWidget(new FooterButton(x, y, w, BTN_H + 1, Component.literal("撤销此 NPC"), this::undoFocused));
         btnUndoAll = addRenderableWidget(new FooterButton(x + (w + gap), y, w, BTN_H + 1, Component.literal("全部撤销"), this::undoAll));
@@ -336,16 +341,21 @@ public final class NpcEditorScreen extends Screen {
     }
 
     private void openNative(int category) {
+        openNative(category, false);
+    }
+
+    private void openNative(int category, boolean create) {
         Draft d = focused();
         String npc = d == null ? "" : d.name;
-        McClient.setScreen(Minecraft.getInstance(), new NpcNativeSettingsScreen(this, npc,
+        NpcNativeSettingsScreen screen = new NpcNativeSettingsScreen(this, npc,
                 d == null ? withShared(Map.of()) : withShared(d.original.nativeSettings()), category,
-                (key, value) -> submitNative(npc, key, value)));
+                (key, value) -> submitNative(npc, key, value));
+        McClient.setScreen(Minecraft.getInstance(), create ? screen.startCreating() : screen);
     }
 
     private void submitNative(String npc, String key, String value) {
         boolean creates = key.equals("create") || key.equals("copy");
-        if (creates) pendingFocus = value;
+        if (creates) { pendingFocus = value; pendingFocusNote = key.equals("copy") ? "已复制为 " : "已新建 NPC："; }
         // "create" names the new NPC; every other key targets the NPC the page was opened for.
         String target = key.equals("create") || npc.isBlank() ? value : npc;
         NetworkHandler.sendToServer(C2SNpcEditorPacket.configure(target, key, value));
@@ -603,6 +613,11 @@ public final class NpcEditorScreen extends Screen {
         String note = tab == Tab.GROUP ? "已选 " + selectedCount() : list.size() == drafts.size() ? String.valueOf(drafts.size()) : list.size() + "/" + drafts.size();
         panel(g, font, l.left, l.top, l.npcRight, l.bottom, "NPC", note);
         int top = l.listTop(), rows = l.rows();
+        if (revealFocus) {
+            revealFocus = false;
+            int at = list.indexOf(focused());
+            if (at >= 0 && (at < npcScroll || at >= npcScroll + rows)) npcScroll = at - rows / 2;
+        }
         npcScroll = Math.max(0, Math.min(npcScroll, Math.max(0, list.size() - rows)));
         if (list.isEmpty()) {
             text(g, font, drafts.isEmpty() ? "暂无 NPC" : "没有匹配的 NPC", l.left + 6, top + 4, l.npcRight - l.left - 12, MUTED);
