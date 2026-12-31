@@ -13,6 +13,10 @@ import java.util.Set;
 
 public class StarModelsCapability {
 
+    /** The list is kept with the player: names that a client makes up must not fill it. */
+    private static final int MAX_MODELS = 2000;
+    private static final int MAX_NAME_LENGTH = 256;
+
     private Set<String> starModels = Sets.newHashSet();
 
     @ExpectPlatform
@@ -21,7 +25,9 @@ public class StarModelsCapability {
     }
 
     public void addModel(String str) {
-        this.starModels.add(str);
+        if (str != null && str.length() <= MAX_NAME_LENGTH && this.starModels.size() < MAX_MODELS) {
+            this.starModels.add(str);
+        }
     }
 
     public void copyFrom(StarModelsCapability other) {

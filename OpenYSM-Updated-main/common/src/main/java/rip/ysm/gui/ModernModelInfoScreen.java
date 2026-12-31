@@ -20,7 +20,6 @@ import java.net.URI;
 import org.apache.commons.lang3.StringUtils;
 import rip.ysm.diag.UiTrace;
 import rip.ysm.gui.components.*;
-import rip.ysm.gui.components.buttons.FooterButton;
 import rip.ysm.gui.components.groups.InfoGroup;
 
 import java.util.ArrayList;
@@ -122,34 +121,20 @@ public class ModernModelInfoScreen extends OptionScreen {
         if (this.minecraft != null) rip.ysm.compat.mc.McClient.setScreen(this.minecraft, parentScreen);
     }
 
-    @Override
-    protected void collectBlurRegions(List<int[]> out) {
-        out.add(new int[]{panelLeft, panelTop, panelRight - panelLeft, 18});
-        int rowScroll = Math.round(rowScrollDisplay);
-        for (OptionRow<?> row : activeRows) {
-            int y = row.getY() - rowScroll;
-            int yBot = y + row.getHeight();
-            if (yBot <= rowAreaTop || y >= rowAreaBottom) continue;
-            int top = Math.max(y, rowAreaTop);
-            int bot = Math.min(yBot, rowAreaBottom);
-            out.add(new int[]{row.getX(), top, row.getWidth(), bot - top});
-        }
-        FooterButton btn = saveBtn;
-        if (btn != null && btn.visible) {
-            out.add(new int[]{btn.getX(), btn.getY(), btn.getWidth(), btn.getHeight()});
-        }
-    }
-
     public void openUrlWithConfirm(String url) {
-        if (StringUtils.isBlank(url)) return;
+        java.net.URI uri = com.elfmcys.yesstevemodel.util.WebLink.parse(url);
+        if (uri == null) {
+            if (StringUtils.isNotBlank(url)) Minecraft.getInstance().keyboardHandler.setClipboard(url);
+            return;
+        }
         rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ConfirmLinkScreen(confirmed -> {
             if (confirmed) {
                 try {
-                    rip.ysm.compat.mc.McClient.openUri(java.net.URI.create(url));
+                    rip.ysm.compat.mc.McClient.openUri(uri);
                 } catch (Exception ignored) {
                 }
             }
             rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), this);
-        }, Component.literal(url), java.net.URI.create(url), true));
+        }, Component.literal(url), uri, true));
     }
 }

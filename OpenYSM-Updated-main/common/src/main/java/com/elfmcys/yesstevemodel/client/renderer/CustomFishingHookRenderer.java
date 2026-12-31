@@ -20,7 +20,7 @@ import org.spongepowered.asm.mixin.Unique;
 
 public class CustomFishingHookRenderer {
     public static boolean tryRenderCustomHook(FishingHook fishingHook, EntityRenderState state, float partialTick, PoseStack poseStack, YsmBufferSource bufferSource, int packedLight) {
-        return ProjectileCapability.get(fishingHook).map(cap -> {
+        return ProjectileCapability.findExisting(fishingHook).map(cap -> {
             if (cap.isModelInitialized() && cap.isModelReady()) {
                 fishingHook.setXRot(0.0f);
                 fishingHook.xRotO = 0.0f;

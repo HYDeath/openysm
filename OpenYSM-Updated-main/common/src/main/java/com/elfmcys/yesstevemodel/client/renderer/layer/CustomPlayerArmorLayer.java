@@ -41,9 +41,10 @@ public class CustomPlayerArmorLayer extends GeoLayerRenderer<CustomPlayerEntity>
         }
     }
 
-    private boolean isArmorItem(ItemStack stack) {
+    /** As the game decides it: a pumpkin or the head of a player or monster also belongs on the head, but has no armour to draw. */
+    static boolean isArmorItem(ItemStack stack) {
         Equippable equippable = stack.get(DataComponents.EQUIPPABLE);
-        return equippable != null && equippable.slot() == EquipmentSlot.HEAD;
+        return equippable != null && equippable.slot() == EquipmentSlot.HEAD && equippable.assetId().isPresent();
     }
 
     private void renderArmorPiece(PoseStack poseStack, YsmBufferSource bufferSource, int i, AnimatedGeoModel model, Player player, ItemStack stack) {

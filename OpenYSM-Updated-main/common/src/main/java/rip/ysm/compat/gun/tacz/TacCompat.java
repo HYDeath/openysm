@@ -19,17 +19,22 @@ public final class TacCompat {
 
     public static ItemStack rebuildProxyItem(ItemStack stack) {
         if (stack == null || stack.isEmpty()) return stack;
-        try {
-            Class<?> rebuilder = Class.forName("com.tacz.guns.client.util.ProxyGunRebuilder");
-            Object rebuilt = rebuilder.getMethod("tryRebuild", ItemStack.class).invoke(null, stack);
-            return rebuilt instanceof ItemStack itemStack ? itemStack : stack;
-        } catch (Throwable ignored) {
-            return stack;
-        }
+        return Proxies.GUNS.rebuild(stack);
+    }
+
+    /** A class of its own, so that nothing of TACZ is loaded before the first item is asked about. */
+    private static final class Proxies {
+        private static final ProxyItems<ItemStack> GUNS = new ProxyItems<>(ItemStack.class, "com.tacz.guns.client.util.ProxyGunRebuilder", "tryRebuild");
     }
 
     @ExpectPlatform
     public static boolean isLoaded() {
+        throw new AssertionError();
+    }
+
+    /** Whether the player of this game aims with a gun of TACZ. */
+    @ExpectPlatform
+    public static boolean isLocalPlayerAiming() {
         throw new AssertionError();
     }
 

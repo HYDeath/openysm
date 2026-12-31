@@ -1,6 +1,7 @@
 package com.elfmcys.yesstevemodel.network.message;
 
 import com.elfmcys.yesstevemodel.model.ServerModelManager;
+import com.elfmcys.yesstevemodel.network.ClientPacketGuard;
 import com.elfmcys.yesstevemodel.capability.ModelInfoCapability;
 import com.elfmcys.yesstevemodel.resource.models.ModelProperties;
 import rip.ysm.compat.touhoulittlemaid.TouhouMaidCompat;
@@ -54,7 +55,7 @@ public class C2SPlayAnimationPacket {
         if (ctx.isServerSide()) {
             ctx.enqueueWork(() -> {
                 ServerPlayer sender = ctx.getSender();
-                if (sender == null) {
+                if (sender == null || !ClientPacketGuard.allow(sender)) {
                     return;
                 }
                 handleCapability(message, sender);
@@ -65,7 +66,7 @@ public class C2SPlayAnimationPacket {
     private static void handleCapability(C2SPlayAnimationPacket message, ServerPlayer sender) {
         if (message.entityId != -1) {
             Entity entity = ((net.minecraft.server.level.ServerLevel) sender.level()).getEntity(message.entityId);
-            if (TouhouMaidCompat.isMaidEntity(entity)) {
+            if (TouhouMaidCompat.isMaidEntity(entity) && ClientPacketGuard.mayControl(sender, entity)) {
                 TouhouMaidCompat.registerAnimationRoulette(entity, message.category, message.animationIndex);
                 return;
             }

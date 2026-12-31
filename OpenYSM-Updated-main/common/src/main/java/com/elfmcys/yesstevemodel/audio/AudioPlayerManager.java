@@ -16,6 +16,8 @@ import java.util.function.Consumer;
 
 public class AudioPlayerManager {
 
+    private static final int MAX_SOUNDS = 64;
+
     private final Int2ReferenceOpenHashMap<IAudioPlayer> activePlayers = new Int2ReferenceOpenHashMap<>(0);
 
     private final ReferenceArrayList<IAudioPlayer> playerList = new ReferenceArrayList<>(0);
@@ -38,6 +40,7 @@ public class AudioPlayerManager {
         if (soundInstance == null) {
             return false;
         }
+        makeRoom();
         if (soundId != 0) {
             if (forceReplace) {
                 IAudioPlayer previousPlayer = this.activePlayers.put(soundId, soundInstance);
@@ -62,6 +65,21 @@ public class AudioPlayerManager {
             Minecraft.getInstance().getSoundManager().play(soundInstanceToPlay);
         });
         return true;
+    }
+
+    /** With too many sounds at once the oldest without a name ends; what has already ended does not count. */
+    private void makeRoom() {
+        if (this.activePlayers.size() + this.playerList.size() < MAX_SOUNDS) {
+            return;
+        }
+        tick();
+        while (this.activePlayers.size() + this.playerList.size() >= MAX_SOUNDS) {
+            if (!this.playerList.isEmpty()) {
+                this.playerList.remove(0).release();
+            } else {
+                stopSound(this.activePlayers.keySet().iterator().nextInt());
+            }
+        }
     }
 
     public boolean stopSound(int soundId) {

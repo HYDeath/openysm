@@ -35,6 +35,16 @@ public class ModelInfoCapability {
 
     private boolean mandatory;
 
+    /** What one client may make the server keep and save for it. */
+    private static final int MAX_STORED_MODELS = 128;
+
+    private static final int MAX_STORED_VARIABLES = 256;
+
+    /** Everybody who sees the player loads the model it changes to: this many changes are sent at once, after that one every 7 ticks. */
+    private static final int MODEL_SEND_BURST = 3;
+
+    private static final int TICKS_PER_MODEL_SEND = 7;
+
     private Int2ReferenceOpenHashMap<Object2FloatOpenHashMap<String>> molangStorage;
 
     private PlayerStateSynchronizer animSync;
@@ -42,6 +52,10 @@ public class ModelInfoCapability {
     private boolean disabled;
 
     private boolean dirty;
+
+    private int modelSendCredit = MODEL_SEND_BURST * TICKS_PER_MODEL_SEND;
+
+    private int modelSendTick;
 
     private final Queue<Consumer<Object2FloatOpenHashMap<String>>> pendingCallbacks;
 
@@ -142,6 +156,13 @@ public class ModelInfoCapability {
     }
 
     public void applyFeedback(ServerPlayer serverPlayer, FeedbackData feedbackData) {
+        if (feedbackData.stringValues().isEmpty()) {
+            return;
+        }
+        Object2FloatOpenHashMap<String> stored = this.molangStorage.get(feedbackData.entityId());
+        if (stored == null ? this.molangStorage.size() >= MAX_STORED_MODELS : stored.size() >= MAX_STORED_VARIABLES && !stored.keySet().containsAll(feedbackData.stringValues().keySet())) {
+            return;
+        }
         this.molangStorage.compute(feedbackData.entityId(), (num, object2FloatOpenHashMap) -> {
             if (object2FloatOpenHashMap != null) {
                 object2FloatOpenHashMap.putAll(feedbackData.stringValues());
@@ -175,6 +196,20 @@ public class ModelInfoCapability {
 
     public boolean isDirty() {
         return this.dirty;
+    }
+
+    /**
+     * Whether the changed model is sent in this tick. It stays {@link #isDirty} until then, so changes that follow quickly are merged into one
+     * message, which carries the last of them.
+     */
+    public boolean takeModelSend(int serverTick) {
+        this.modelSendCredit = Math.min(MODEL_SEND_BURST * TICKS_PER_MODEL_SEND, this.modelSendCredit + Math.max(0, serverTick - this.modelSendTick));
+        this.modelSendTick = serverTick;
+        if (this.modelSendCredit < TICKS_PER_MODEL_SEND) {
+            return false;
+        }
+        this.modelSendCredit -= TICKS_PER_MODEL_SEND;
+        return true;
     }
 
     public void clearDirty() {

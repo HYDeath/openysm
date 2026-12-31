@@ -72,6 +72,11 @@ public final class PlayerPreviewEntity extends CustomPlayerEntity implements IPr
     }
 
     @Override
+    public boolean spreadsUpdates() {
+        return false;
+    }
+
+    @Override
     public void onModelLoaded(ModelAssembly context) {
         this.animationStateMachine.setPreviousAnimation(StringPool.EMPTY);
         this.animationStateMachine.setQueuedAnimation(StringPool.EMPTY);

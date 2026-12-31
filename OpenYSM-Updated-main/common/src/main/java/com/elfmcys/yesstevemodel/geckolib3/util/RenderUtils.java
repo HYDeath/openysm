@@ -58,6 +58,7 @@ public final class RenderUtils {
         poseStack.translate(0.0f, -1.501f, 0.0f);
     }
 
+    /** Whether the locator is hidden: one of its bones, the last one included, is scaled to nothing. */
     public static boolean prepMatrixForLocator(PoseStack poseStack, List<? extends IBone> locatorHierarchy) {
         boolean scaleCheck = false;
         for (int i = 0; i < locatorHierarchy.size() - 1; i++) {
@@ -70,8 +71,7 @@ public final class RenderUtils {
         RenderUtils.translateMatrixToBone(poseStack, lastBone);
         RenderUtils.translateToPivotPoint(poseStack, lastBone);
         RenderUtils.rotateMatrixAroundBone(poseStack, lastBone);
-        RenderUtils.scaleMatrixForBone(poseStack, lastBone);
-        return scaleCheck;
+        return RenderUtils.scaleMatrixForBone(poseStack, lastBone) || scaleCheck;
     }
 
     public static Matrix4f invertAndMultiplyMatrices(Matrix4f baseMatrix, Matrix4f inputMatrix) {

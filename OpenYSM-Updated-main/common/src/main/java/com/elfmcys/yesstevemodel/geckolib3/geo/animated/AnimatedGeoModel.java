@@ -3,6 +3,7 @@ package com.elfmcys.yesstevemodel.geckolib3.geo.animated;
 import rip.ysm.compat.touhoulittlemaid.TouhouMaidBoneProcessor;
 import com.elfmcys.yesstevemodel.geckolib3.core.molang.util.StringPool;
 import com.elfmcys.yesstevemodel.geckolib3.core.processor.IBone;
+import com.elfmcys.yesstevemodel.geckolib3.geo.PoseCache;
 import com.elfmcys.yesstevemodel.geckolib3.geo.render.built.GeoModel;
 import com.elfmcys.yesstevemodel.geckolib3.geo.render.built.GeoBone;
 import it.unimi.dsi.fastutil.ints.Int2ReferenceMap;
@@ -33,6 +34,8 @@ public class AnimatedGeoModel {
     private final float[] absPivotData;
 
     private final GeoModel geoModel;
+
+    private final PoseCache poseCache;
 
     @NotNull
     private final List<IBone> headBones;
@@ -99,6 +102,7 @@ public class AnimatedGeoModel {
 
     public AnimatedGeoModel(GeoModel data) {
         this.geoModel = data;
+        this.poseCache = new PoseCache(data);
 
         List<GeoBone> bones = data.topLevelBones();
         this.matrixData = new float[MATRIX_STRIDE * bones.size()];
@@ -144,6 +148,11 @@ public class AnimatedGeoModel {
 
     public float[] getAbsPivotData() {
         return this.absPivotData;
+    }
+
+    /** Bone matrices built from {@link #getMatrixData()}, reused while the pose does not change. */
+    public PoseCache getPoseCache() {
+        return this.poseCache;
     }
 
     public Int2ReferenceMap<IBone> bones() {

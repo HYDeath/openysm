@@ -68,7 +68,7 @@ public class OggVorbisAudioStream implements IAudioStreamSupport {
         int outBytes = outMonoSamples * 2;
         if (outBytes <= 0) {
             if (this.cacheBuilder != null && this.isEndOfStream) {
-                this.cacheBuilder.flushToCache();
+                this.cacheBuilder.flushToCache(this.audioFormat);
             }
             return EMPTY_BUFFER;
         }
@@ -90,7 +90,7 @@ public class OggVorbisAudioStream implements IAudioStreamSupport {
         if (this.cacheBuilder != null) {
             this.cacheBuilder.appendAudio(out.duplicate());
             if (this.isEndOfStream) {
-                this.cacheBuilder.flushToCache();
+                this.cacheBuilder.flushToCache(this.audioFormat);
             }
         }
         return out;
@@ -107,8 +107,11 @@ public class OggVorbisAudioStream implements IAudioStreamSupport {
 
     public void close() throws IOException {
         if (!this.isClosed) {
-            this.oggStream.close();
             this.isClosed = true;
+            if (this.cacheBuilder != null) {
+                this.cacheBuilder.discard();
+            }
+            this.oggStream.close();
         }
     }
 

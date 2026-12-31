@@ -17,7 +17,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.ConfirmLinkScreen;
 import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.FormattedCharSequence;
@@ -57,15 +56,12 @@ public class ModelInfoScreen extends Screen {
     }
 
     private void initWidgets() {
-        TextureManager textureManager = Minecraft.getInstance().getTextureManager();
         this.textureList.clear();
         List<AuthorInfo> authorInfo = this.modelData.getExtraInfo().getAuthors();
         Map<String, OuterFileTexture> avatars = this.renderContext.getTextureRegistry().getAuthorAvatars();
         for (int i = 0; i < authorInfo.size(); i++) {
             OuterFileTexture avatar = avatars.get(authorInfo.get(i).getName());
             if (avatar != null) {
-                textureManager.register(Identifier.fromNamespaceAndPath(YesSteveModel.MOD_ID, "avatars/" + i), avatar);
-                avatar.load();
                 this.textureList.add(UploadManager.getOrCreateLocatable(avatar, true));
             } else {
                 this.textureList.add(null);
@@ -124,13 +120,18 @@ public class ModelInfoScreen extends Screen {
     }
 
     private void openUrl(@Nullable String str) {
-        if (str != null && StringUtils.isNoneBlank(str)) {
+        java.net.URI uri = com.elfmcys.yesstevemodel.util.WebLink.parse(str);
+        if (uri == null) {
+            if (StringUtils.isNotBlank(str)) {
+                Minecraft.getInstance().keyboardHandler.setClipboard(str);
+            }
+        } else {
             rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ConfirmLinkScreen(confirmed -> {
                 if (confirmed) {
-                    rip.ysm.compat.mc.McClient.openUri(java.net.URI.create(str));
+                    rip.ysm.compat.mc.McClient.openUri(uri);
                 }
                 rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), this);
-            }, Component.literal(str), java.net.URI.create(str), true));
+            }, Component.literal(str), uri, true));
         }
     }
 

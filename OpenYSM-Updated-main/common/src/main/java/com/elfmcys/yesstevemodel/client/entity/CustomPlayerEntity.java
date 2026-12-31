@@ -196,4 +196,11 @@ public abstract class CustomPlayerEntity extends LivingAnimatable<Player> implem
             executeExpression(MolangEventDispatcher.createExpression(this.syncIValues, floatArrayList), true, false, null);
         }
     }
+
+    /** The same for a packet of another client. */
+    public void executeRemoteAnimationExpression(FloatArrayList floatArrayList) {
+        if (this.syncIValues != null) {
+            executeRemoteExpression(MolangEventDispatcher.createExpression(this.syncIValues, floatArrayList));
+        }
+    }
 }

@@ -20,6 +20,8 @@ import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import static com.elfmcys.yesstevemodel.client.gui.NpcPageLogic.checkActionValue;
+import static com.elfmcys.yesstevemodel.client.gui.NpcPageLogic.integer;
 import static com.elfmcys.yesstevemodel.client.gui.NpcUiKit.*;
 
 /**
@@ -70,7 +72,10 @@ public final class NpcNativeSettingsScreen extends Screen {
     private final List<Row> rows = new ArrayList<>();
     private final List<Chip> chips = new ArrayList<>();
     private int category, scroll;
-    private String trigger = "RIGHT_CLICK", actionType = "";
+    private String trigger = "RIGHT_CLICK", actionType;
+    /** The action that is being changed, as it was when 修改 was clicked; null for a new one. */
+    @Nullable private NpcPageLogic.Action changing;
+    private final NpcPageLogic.ActionNumbers numbers = new NpcPageLogic.ActionNumbers();
     @Nullable private Row editing, picking;
     @Nullable private String pendingKey, armedKey;
     private long armedAt;
@@ -91,8 +96,7 @@ public final class NpcNativeSettingsScreen extends Screen {
         super(Component.literal(npc.isBlank() ? "NPC 原生设置 · 新建" : "NPC 原生设置 · " + npc));
         this.parent = parent; this.npc = npc; this.settings = settings; this.submit = submit;
         this.category = npc.isBlank() ? CATEGORY_MANAGE : initialCategory;
-        List<String> types = actionTypes();
-        this.actionType = types.isEmpty() ? "message" : types.getFirst();
+        this.actionType = NpcPageLogic.typeOfNewAction(actionTypes());
     }
 
     NpcEditorScreen parent() { return parent; }
@@ -100,16 +104,24 @@ public final class NpcNativeSettingsScreen extends Screen {
 
     // ------------------------------------------------------------------ server feedback
 
-    void onResult(boolean ok, String message) {
+    /** @param shown what the editor makes of this answer together with those before it */
+    void onResult(boolean ok, NpcPageLogic.Answers.Shown shown) {
         pendingKey = null;
-        setStatus(message == null || message.isBlank() ? (ok ? "已应用" : "操作失败") : message, ok ? OK : ERROR);
+        numbers.answered(ok);
+        if (!ok) awaitingName = "";
+        setStatus(shown.text().isBlank() ? (shown.good() ? "已应用" : "操作失败") : shown.text(), shown.good() ? OK : ERROR);
     }
 
     /** Called with this NPC's refreshed settings, or null when it no longer exists. */
     void onList(@Nullable Map<String, String> fresh, Predicate<String> exists) {
         if (!awaitingName.isEmpty() && exists.test(awaitingName)) { McClient.setScreen(Minecraft.getInstance(), parent); return; }
         if (!npc.isBlank() && fresh == null) { McClient.setScreen(Minecraft.getInstance(), parent); return; }
-        if (fresh != null) settings = fresh;
+        if (fresh != null) {
+            settings = fresh;
+            boolean waited = numbers.areOld(System.nanoTime());
+            numbers.list();
+            if (waited && !numbers.areOld(System.nanoTime())) armedKey = null; // "确认删除" was asked for the action that had this number before
+        }
         buildRows();
     }
 
@@ -129,7 +141,7 @@ public final class NpcNativeSettingsScreen extends Screen {
                 rows.add(Row.bool("collidable", "碰撞", "玩家能否推挤 / 被阻挡"));
             }
             case CATEGORY_LOOK -> {
-                rows.add(Row.text("skin", "原生皮肤", "玩家名 / UUID / 皮肤 URL / @mirror / @none；无 MOD 客户端看到此皮肤"));
+                rows.add(Row.text("skin", "原生皮肤", "玩家名 / UUID / @none；无 MOD 客户端看到此皮肤"));
                 if (supports("skinSlim")) rows.add(Row.bool("skinSlim", "纤细手臂（Alex）", "皮肤使用 slim 模型"));
                 rows.add(Row.bool("mirrorSkin", "镜像观看者皮肤", "开启后每个玩家看到的是自己的皮肤"));
                 rows.add(Row.bool("glowing", "发光", "描边高亮"));
@@ -139,7 +151,7 @@ public final class NpcNativeSettingsScreen extends Screen {
                 rows.add(Row.bool("turnToPlayer", "看向玩家", "附近有玩家时转头看向他"));
                 rows.add(Row.text("turnToPlayerDistance", "看向距离", "-1 = 默认，0 = 禁用，> 0 = 格数", v -> integer(v, -1, 512)));
                 rows.add(Row.choice("visibility", "可见规则", "所有人 / 需要权限 / 手动指定"));
-                rows.add(Row.text("visibilityDistance", "可视距离", "-1 = 使用服务端默认，单位：格", v -> integer(v, -1, 1_000_000)));
+                rows.add(Row.text("visibilityDistance", "可视距离", "-1 = 使用服务端默认，单位：格", v -> integer(v, -1, 4096)));
             }
             case CATEGORY_EQUIPMENT -> {
                 String[][] slots = {{"MAINHAND", "主手"}, {"OFFHAND", "副手"}, {"HEAD", "头盔"}, {"CHEST", "胸甲"}, {"LEGS", "护腿"}, {"FEET", "靴子"}};
@@ -206,9 +218,8 @@ public final class NpcNativeSettingsScreen extends Screen {
     /** "type|value" as sent by the server, shown as "<type label>：<value>". */
     private static String actionSummary(String raw) {
         if (raw == null) return "";
-        int p = raw.indexOf('|');
-        String type = p < 0 ? raw : raw.substring(0, p), value = p < 0 ? "" : raw.substring(p + 1);
-        return value.isBlank() ? actionTypeLabel(type) : actionTypeLabel(type) + "：" + value;
+        NpcPageLogic.Action a = NpcPageLogic.Action.parse(raw);
+        return a.value().isBlank() ? actionTypeLabel(a.type()) : actionTypeLabel(a.type()) + "：" + a.value();
     }
 
     /**
@@ -274,27 +285,6 @@ public final class NpcNativeSettingsScreen extends Screen {
         } catch (NumberFormatException e) {
             return "请输入数字";
         }
-    }
-
-    @Nullable
-    private static String integer(String v, long min, long max) {
-        try {
-            long n = Long.parseLong(v.trim());
-            return n >= min && n <= max ? null : "取值范围 " + min + " ~ " + max;
-        } catch (NumberFormatException e) {
-            return "请输入整数";
-        }
-    }
-
-    /** Mirrors what each FancyNpcs action does with its value (fn-v2-api actions/types). */
-    @Nullable
-    private static String checkActionValue(String type, String v) {
-        return switch (type) {
-            case "block_until_done", "execute_random_action" -> null;
-            case "wait" -> integer(v, 0, 86_400);
-            case "need_item" -> v.trim().matches("[A-Za-z0-9_:.-]+( \\d+)?") ? null : "格式：物品ID [数量]，如 diamond 3";
-            default -> v.isBlank() ? "请输入参数" : null;
-        };
     }
 
     private static String trim(double d) { return d == Math.rint(d) ? String.valueOf((long) d) : String.valueOf(d); }
@@ -380,7 +370,7 @@ public final class NpcNativeSettingsScreen extends Screen {
         rowTop = verticalTabs ? panelTop + 22 : panelTop + 42;
         rowRight = panelRight;
         barY = panelBottom - 60;
-        rowBottom = barY - 15;
+        rowBottom = rowTop + NpcPageLogic.wholeRows(barY - 12 - rowTop, ROW_H, ROW_GAP); // the line above the bar needs 11
 
         int bw = 48;
         int typeW = editing != null && isActionEdit(editing) ? Math.min(96, (rowRight - rowLeft) / 4) : 0;
@@ -439,7 +429,11 @@ public final class NpcNativeSettingsScreen extends Screen {
                     + settings.getOrDefault("location.z", "0") + "|" + settings.getOrDefault("location.yaw", "0") + "|"
                     + settings.getOrDefault("location.pitch", "0");
         }
-        if (isActionEdit(row) || row.key.equals("create") || row.key.equals("copy")) return "";
+        if (isActionEdit(row)) {
+            NpcPageLogic.Action stored = storedAction(row);
+            return stored == null ? "" : stored.value();
+        }
+        if (row.key.equals("create") || row.key.equals("copy")) return "";
         return settings.getOrDefault(row.key, "");
     }
 
@@ -447,14 +441,28 @@ public final class NpcNativeSettingsScreen extends Screen {
 
     private void send(Row row, String value) {
         if (npc.isBlank() && !row.key.equals("create")) { setStatus("先在编辑器中选择一个 NPC", ERROR); return; }
-        if (row.key.equals("create") || row.key.equals("copy")) awaitingName = value;
+        if (numbersAreOld(row)) return;
+        numbers.sent(row.key, System.nanoTime());
+        if (row.key.equals("create") || row.key.equals("copy")) awaitingName = parent.has(value) ? "" : value; // a name that is taken will be refused
         pendingKey = row.key; armedKey = null;
         submit.accept(row.key, value);
         setStatus("正在应用「" + row.label + "」…", INFO);
     }
 
+    private boolean numbersAreOld(Row row) {
+        if (numbers.mayBeSent(row.key, System.nanoTime())) return false;
+        setStatus("正在等服务器的新顺序，请再点一次", DIRTY);
+        return true;
+    }
+
     private void startEdit(Row row) {
         closePicker();
+        if (isActionEdit(row)) {
+            NpcPageLogic.Action stored = storedAction(row);
+            if (stored == null && row.key.startsWith("action.set.")) { setStatus("这个动作已经不在了", ERROR); return; }
+            changing = stored;
+            actionType = stored == null ? NpcPageLogic.typeOfNewAction(actionTypes()) : stored.type();
+        }
         editing = row; armedKey = null;
         init();
         valueBox.setValue(defaultValue(row));
@@ -462,9 +470,23 @@ public final class NpcNativeSettingsScreen extends Screen {
         setStatus(row.label + "：" + row.help, SUB);
     }
 
+    /** The action that this row changes, as it is now; null when the row adds one. */
+    @Nullable
+    private NpcPageLogic.Action storedAction(Row row) {
+        String raw = row.key.startsWith("action.set.") ? settings.get("action." + row.key.substring(11) + "." + row.value) : null;
+        return raw == null ? null : NpcPageLogic.Action.parse(raw);
+    }
+
     private void applyEdit() {
         if (editing == null) return;
         Row row = editing;
+        if (numbersAreOld(row)) return; // what was typed stays
+        if (row.key.startsWith("action.set.") && !java.util.Objects.equals(changing, storedAction(row))) {
+            // Only its number is sent: after a move or a removal that is another action.
+            editing = null; init();
+            setStatus("动作的顺序或内容刚刚变了，没有修改；请重新点那一行的「修改」", ERROR);
+            return;
+        }
         String value = valueBox.getValue();
         if (!isActionEdit(row) && value.isBlank() && !row.key.startsWith("equipment.") && !row.key.equals("displayName") && !row.key.equals("skin")) {
             setStatus("请输入内容", ERROR); return;
@@ -489,9 +511,7 @@ public final class NpcNativeSettingsScreen extends Screen {
     }
 
     private void cycleActionType() {
-        List<String> types = actionTypes();
-        if (types.isEmpty()) return;
-        actionType = types.get(Math.floorMod(types.indexOf(actionType) + 1, types.size()));
+        actionType = NpcPageLogic.nextType(actionTypes(), actionType, changing == null ? "" : changing.type());
         syncEditBar();
     }
 
@@ -581,7 +601,7 @@ public final class NpcNativeSettingsScreen extends Screen {
         init();
     }
 
-    private int contentHeight() { return rows.size() * (ROW_H + ROW_GAP); }
+    private int contentHeight() { return Math.max(0, rows.size() * (ROW_H + ROW_GAP) - ROW_GAP); }
     private void clampScroll() { scroll = Math.max(0, Math.min(scroll, Math.max(0, contentHeight() - (rowBottom - rowTop)))); }
 
     // ------------------------------------------------------------------ rendering
@@ -606,9 +626,9 @@ public final class NpcNativeSettingsScreen extends Screen {
         } else {
             text(g, font, "编辑「" + editing.label + "」", rowLeft + 2, barY - 11, rowRight - rowLeft - 4, INFO);
         }
-        // Same left edge as the rows, the hint and the edit bar (with vertical tabs the panel edge is further left).
-        text(g, font, status, rowLeft + 2, panelBottom - 34, rowRight - rowLeft - 4, statusColor);
         super.extractRenderState(g, hx, hy, partial);
+        // Same left edge as the rows, the hint and the edit bar (with vertical tabs the panel edge is further left).
+        status(g, font, status, rowLeft + 2, panelBottom - 34, rowRight - rowLeft - 4, statusColor, hx, hy);
         if (picking != null) renderPicker(g, mx, my, partial);
     }
 
@@ -653,8 +673,9 @@ public final class NpcNativeSettingsScreen extends Screen {
             boolean hover = visible && inside(mx, my, rowLeft, y, right - rowLeft, ROW_H);
             if (hover) hovered = row;
             boolean clickable = row.kind == Kind.TEXT || row.kind == Kind.BOOL || row.kind == Kind.ENUM || row.kind == Kind.ACTION;
-            g.fill(rowLeft, y, right, y + ROW_H, row == editing ? ROW_SELECTED : hover && clickable ? ROW_HOVER : ROW);
-            if (row == editing) g.fill(rowLeft, y, rowLeft + 2, y + ROW_H, ACCENT);
+            boolean edited = editing != null && NpcPageLogic.isEdited(row.key, row.value, editing.key, editing.value); // init() makes new rows
+            g.fill(rowLeft, y, right, y + ROW_H, edited ? ROW_SELECTED : hover && clickable ? ROW_HOVER : ROW);
+            if (edited) g.fill(rowLeft, y, rowLeft + 2, y + ROW_H, ACCENT);
             if (clickable && visible) {
                 final Row target = row;
                 chips.add(new Chip(rowLeft, y, right - rowLeft, ROW_H, () -> activate(target, false)));
@@ -663,10 +684,11 @@ public final class NpcNativeSettingsScreen extends Screen {
 
             int labelW = (right - rowLeft) * 45 / 100;
             text(g, font, row.label, rowLeft + 7, y + 4, labelW - 10, row.kind == Kind.INFO ? SUB : TEXT);
-            text(g, font, row.help, rowLeft + 7, y + 15,
-                    row.kind == Kind.ACTION_ITEM ? right - rowLeft - 60 : right - rowLeft - 14, row.kind == Kind.ACTION_ITEM ? SUB : MUTED);
             int chipRight = right - 4, cy = y + 4, ch = 12;
+            if (row.kind != Kind.ACTION_ITEM) text(g, font, row.help, rowLeft + 7, y + 15, right - rowLeft - 14, MUTED);
             chipRight = renderControls(g, row, chipRight, cy, ch, mx, my, visible);
+            // An action has up to four buttons beside its text, not above it.
+            if (row.kind == Kind.ACTION_ITEM) text(g, font, row.help, rowLeft + 7, y + 15, chipRight - rowLeft - 10, SUB);
             if (row.kind != Kind.ACTION_ITEM) {
                 String value = currentValue(row);
                 int maxW = chipRight - (rowLeft + labelW) - 6;
@@ -701,7 +723,7 @@ public final class NpcNativeSettingsScreen extends Screen {
                 right = control(g, armed(row) ? "确认删除" : row.button, right, y + 3, h + 2, mx, my, visible,
                         armed(row) ? 0xE0B02828 : DANGER, () -> confirmOrRun(row, () -> send(row, row.value)));
                 if (supports("action.set")) right = control(g, "修改", right, y + 3, h + 2, mx, my, visible, CHIP,
-                        () -> startEdit(Row.text("action.set." + trigger, "修改动作 " + row.label, "选择类型并填写新参数")
+                        () -> startEdit(Row.text("action.set." + trigger, "修改动作 " + row.label, "改类型或参数，回车应用")
                                 .withValue(row.value)));
                 if (supports("action.moveDown")) right = control(g, "↓", right, y + 3, h + 2, mx, my, visible, CHIP,
                         () -> send(Row.action("action.moveDown." + trigger, "下移 " + row.label, "", "", row.value, false), row.value));
@@ -785,7 +807,11 @@ public final class NpcNativeSettingsScreen extends Screen {
 
     @Override public boolean mouseClicked(MouseButtonEvent e, boolean twice) {
         if (picking != null) return pickerClick(e, twice);
-        if (super.mouseClicked(e, twice)) return true;
+        if (super.mouseClicked(e, twice)) {
+            // A clicked button takes the focus; whoever is typing goes on typing after 类型 or a refused 应用.
+            if (editing != null) setFocused(valueBox);
+            return true;
+        }
         // Right click on a short option row cycles backwards.
         // Button numbers differ between client lines (26.3: left = 1, right = 3); McClient knows which is which.
         if (McClient.isSecondaryButton(e.button())) {

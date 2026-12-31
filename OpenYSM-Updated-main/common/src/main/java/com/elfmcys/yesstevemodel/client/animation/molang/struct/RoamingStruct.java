@@ -43,6 +43,9 @@ public class RoamingStruct implements Struct {
 
     @Override
     public void putProperty(int name, Object value) {
+        if (this.floatVars.size() >= MAX_FIELDS && !this.floatVars.containsKey(name)) {
+            return;
+        }
         float f = ValueConversions.asFloat(value);
         if (f == this.floatVars.put(name, f)) {
             return;
@@ -53,6 +56,11 @@ public class RoamingStruct implements Struct {
         }
         this.pendingBoneData.changedVariables().put(name, f);
         this.dirty = true;
+    }
+
+    @Override
+    public int size() {
+        return this.floatVars.size();
     }
 
     @Override

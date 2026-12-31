@@ -34,13 +34,10 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class JoinPlayerAnimationKey {
-    private static final int KEY_EQUAL = 46;
-    private static final int KEY_KP_EQUAL = 103;
-    public static final KeyMapping KEY_MAPPING = KeyMappingFactory.createInGameNone("key.yes_steve_model.join_animation.desc", rip.ysm.compat.mc.McClient.keyboard(), KEY_EQUAL, KeyMappingFactory.YSM_CATEGORY);
+    public static final KeyMapping KEY_MAPPING = KeyMappingFactory.createInGameNone("key.yes_steve_model.join_animation.desc", rip.ysm.compat.mc.McClient.keyboard(), InputConstants.KEY_EQUALS, KeyMappingFactory.YSM_CATEGORY);
     private static UUID followingPlayer;
     private static String lastFollowedAnimation = StringPool.EMPTY;
     private static long lastJoinSendTick = -1L;
-    private static boolean lastEqualKeyDown;
     private static boolean lastMappedKeyDown;
     private static boolean announcedFollowing;
     private static float lastTargetAnimationTick = -1.0f;
@@ -67,13 +64,10 @@ public final class JoinPlayerAnimationKey {
             handledClick = true;
         }
         boolean mappedKeyDown = KEY_MAPPING.isDown();
-        boolean equalKeyDown = rip.ysm.compat.mc.McClient.isKeyDown(KEY_EQUAL)
-                || rip.ysm.compat.mc.McClient.isKeyDown(KEY_KP_EQUAL);
-        if (((mappedKeyDown && !lastMappedKeyDown) || (equalKeyDown && !lastEqualKeyDown)) && !handledClick) {
+        if (mappedKeyDown && !lastMappedKeyDown && !handledClick) {
             onKeyInput(minecraft, localPlayer);
         }
         lastMappedKeyDown = mappedKeyDown;
-        lastEqualKeyDown = equalKeyDown;
         if (followingPlayer == null || minecraft.level == null) {
             return;
         }
@@ -111,7 +105,7 @@ public final class JoinPlayerAnimationKey {
         });
         if (localPlayer.tickCount % 80 == 0) {
             announceFollowing(true);
-            showOverlay(Component.literal("YSM: 正在跟随表情动作，按蹲下取消。"));
+            showOverlay(Component.translatable("message.yes_steve_model.join.following"));
         }
     }
 
@@ -155,18 +149,18 @@ public final class JoinPlayerAnimationKey {
         }
         Player targetPlayer = getLookedAtPlayer(minecraft, localPlayer);
         if (localPlayer == null || targetPlayer == null) {
-            showOverlay(Component.literal("YSM: 请看向要加入表情的玩家。"));
+            showOverlay(Component.translatable("message.yes_steve_model.join.look"));
             return;
         }
         if (targetPlayer == localPlayer) {
-            showOverlay(Component.literal("YSM: 请看向要加入表情的玩家。"));
+            showOverlay(Component.translatable("message.yes_steve_model.join.look"));
             return;
         }
         followingPlayer = targetPlayer.getUUID();
         lastFollowedAnimation = StringPool.EMPTY;
         lastTargetAnimationTick = -1.0f;
         announceFollowing(true);
-        showOverlay(Component.literal("YSM: 已加入 " + targetPlayer.getName().getString() + " 的表情动作，按蹲下取消。"));
+        showOverlay(Component.translatable("message.yes_steve_model.join.joined", targetPlayer.getName()));
         PlayerCapability.get(targetPlayer).ifPresent(targetCap -> {
             String animationKey = targetCap.getSelectedModelId();
             if (StringUtils.isBlank(animationKey) || "idle".equals(animationKey)) {
@@ -183,7 +177,7 @@ public final class JoinPlayerAnimationKey {
         lastTargetAnimationTick = -1.0f;
         announceFollowing(false);
         if (notify) {
-            showOverlay(Component.literal("YSM: 已取消表情动作跟随。"));
+            showOverlay(Component.translatable("message.yes_steve_model.join.stopped"));
         }
     }
 
@@ -249,7 +243,7 @@ public final class JoinPlayerAnimationKey {
                 return true;
             }
         }
-        showOverlay(Component.literal("YSM: 当前模型没有同名表情动作 " + animationKey));
+        showOverlay(Component.translatable("message.yes_steve_model.join.missing", animationKey));
         return false;
     }
 

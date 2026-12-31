@@ -17,6 +17,9 @@ import org.jetbrains.annotations.Nullable;
 import rip.ysm.api.network.PacketDirection;
 import rip.ysm.api.network.YSMChannel;
 
+import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
+
 public final class NetworkHandler {
 
     public static final String VERSION = "2.6.0";
@@ -100,13 +103,32 @@ public final class NetworkHandler {
     }
 
     public static void sendToServer(Object obj) {
-        if (isClientConnected()) {
-            YSMChannel.sendToServer(obj);
-        }
+        whileInGame(() -> {
+            if (isClientConnected()) {
+                YSMChannel.sendToServer(obj);
+            }
+        });
     }
 
     public static void sendToServerUnchecked(Object obj) {
-        YSMChannel.sendToServer(obj);
+        whileInGame(() -> YSMChannel.sendToServer(obj));
+    }
+
+    /**
+     * On the way to another server the connection speaks another protocol, and a packet of ours would end it. The game gives up the
+     * player before that and gets a new one after it, both on its own thread; so it is on that thread that one can tell.
+     */
+    private static void whileInGame(Runnable send) {
+        Minecraft client = Minecraft.getInstance();
+        whileInGame(client.isSameThread(), client, () -> client.getConnection() != null, send);
+    }
+
+    static void whileInGame(boolean onGameThread, Executor gameThread, BooleanSupplier inGame, Runnable send) {
+        if (!onGameThread) {
+            gameThread.execute(() -> whileInGame(true, gameThread, inGame, send));
+        } else if (inGame.getAsBoolean()) {
+            send.run();
+        }
     }
 
     public static void sendToClientPlayer(Object obj, Player player) {

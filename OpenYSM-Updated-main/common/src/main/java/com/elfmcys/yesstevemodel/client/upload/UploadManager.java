@@ -17,10 +17,22 @@ import org.apache.commons.lang3.time.StopWatch;
 import java.lang.ref.WeakReference;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 public class UploadManager {
 
     private static final int UPLOAD_TIME_LIMIT_MS = 20;
+
+    /** Decoded pictures lie in native memory until they are uploaded, up to 16 MB for 2048 x 2048. */
+    private static final int MAX_DECODING = 2;
+
+    private static final Executor decoder = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "YSM-Picture-Thread");
+        thread.setDaemon(true);
+        thread.setPriority(Thread.NORM_PRIORITY - 1);
+        return thread;
+    });
 
     private static long textureCounter = 0;
 
@@ -30,7 +42,10 @@ public class UploadManager {
 
     private static final ConcurrentHashMap<AbstractTexture, ReferenceIntMutablePair<Identifier>> expiredTextures = new ConcurrentHashMap<>();
 
-    private static final Queue<Identifier> pendingReleases = Queues.newArrayDeque();
+    private static final Queue<Release> pendingReleases = Queues.newArrayDeque();
+
+    private record Release(Identifier identifier, AbstractTexture texture) {
+    }
 
     public static IResourceLocatable getOrCreateLocatable(AbstractTexture texture, boolean register) {
         return getOrCreateLocatableWithSize(texture, register, 200);
@@ -78,10 +93,7 @@ public class UploadManager {
         WeakReference<TextureLocatable> reference = textureCache.remove(abstractTexture);
         TextureLocatable locatable = reference == null ? null : reference.get();
         if (locatable != null && locatable.registered) {
-            pendingReleases.add(locatable.identifier);
-        }
-        if (abstractTexture instanceof OuterFileTexture outer) {
-            outer.closeImage();
+            pendingReleases.add(new Release(locatable.identifier, abstractTexture));
         }
     }
 
@@ -93,7 +105,7 @@ public class UploadManager {
                 Map.Entry<AbstractTexture, ReferenceIntMutablePair<Identifier>> next = it.next();
                 int iSecondInt = next.getValue().secondInt();
                 if (iSecondInt <= 0) {
-                    pendingReleases.add(next.getValue().first());
+                    pendingReleases.add(new Release(next.getValue().first(), next.getKey()));
                     it.remove();
                 } else {
                     next.getValue().second(iSecondInt - 1);
@@ -102,15 +114,16 @@ public class UploadManager {
         }
         StopWatch stopWatchCreateStarted = StopWatch.createStarted();
         do {
-            Pair<TextureLocatable, AbstractTexture> pairPoll = pendingUploads.poll();
+            Pair<TextureLocatable, AbstractTexture> pairPoll = pollDecoded();
             if (pairPoll != null) {
                 registerTexture(pairPoll.right(), pairPoll.left());
             } else {
                 TextureManager textureManager = Minecraft.getInstance().getTextureManager();
                 do {
-                    Identifier resourceLocationPoll = pendingReleases.poll();
-                    if (resourceLocationPoll != null) {
-                        textureManager.release(resourceLocationPoll);
+                    Release release = pendingReleases.poll();
+                    if (release != null) {
+                        textureManager.release(release.identifier());
+                        reloadIfShown(release.texture());
                     } else {
                         return;
                     }
@@ -118,6 +131,33 @@ public class UploadManager {
                 return;
             }
         } while (stopWatchCreateStarted.getTime() < UPLOAD_TIME_LIMIT_MS);
+    }
+
+    /** The next one that the card can have at once. Those in front of it are decoded on another thread meanwhile. */
+    private static Pair<TextureLocatable, AbstractTexture> pollDecoded() {
+        int decoding = 0;
+        for (Iterator<Pair<TextureLocatable, AbstractTexture>> it = pendingUploads.iterator(); it.hasNext() && decoding < MAX_DECODING; ) {
+            Pair<TextureLocatable, AbstractTexture> next = it.next();
+            if (next.left().registered) { // by somebody who did not want to wait; a picture decoded for it now would never be closed
+                it.remove();
+            } else if (next.right() instanceof OuterFileTexture outer && !outer.isDecoded()) {
+                outer.decodeAhead(decoder);
+                decoding++;
+            } else {
+                it.remove();
+                return next;
+            }
+        }
+        return null;
+    }
+
+    /** Releasing a name closes the texture; meanwhile it may have come back into use under a new one. */
+    private static void reloadIfShown(AbstractTexture texture) {
+        WeakReference<TextureLocatable> reference = textureCache.get(texture);
+        TextureLocatable locatable = reference == null ? null : reference.get();
+        if (locatable != null && locatable.registered && texture instanceof OuterFileTexture outer) {
+            outer.load();
+        }
     }
 
     private static void registerTexture(AbstractTexture texture, TextureLocatable locatable) {

@@ -28,6 +28,8 @@ final class ResyncQueue {
         JOIN(0, false),
         /** The client itself asked for a resync. */
         CLIENT(1, false),
+        /** The player came from another server while the client was busy with the list of that one. Skipped if it got the new list meanwhile. */
+        NEXT_SERVER(1, true),
         /** The model index changed after a reload. Skipped for players whose index would be identical. */
         RELOAD(2, true),
         /** Another player's private model must become downloadable for this viewer. Skipped if it already is. */
@@ -45,6 +47,12 @@ final class ResyncQueue {
 
         boolean urgent() {
             return priority < 2;
+        }
+
+        /** Whether one sync for this reason also does what one for the other was to do. */
+        private boolean beats(Reason other) {
+            return priority < other.priority || priority == other.priority
+                    && (!skippable && other.skippable || this == RELOAD && other == VISIBILITY); // which looks only at the models that are worn
         }
 
         /** True when the work may be dropped if it would not change what the player already has. */
@@ -69,18 +77,23 @@ final class ResyncQueue {
     private static final class Entry {
         final UUID id;
         Reason reason;
-        final long enqueuedNanos;
         long notBeforeNanos;
+        /** Since when a sync that is still running has been in the way; null while none was. */
+        final Long busySinceNanos;
 
-        Entry(UUID id, Reason reason, long enqueuedNanos, long notBeforeNanos) {
+        Entry(UUID id, Reason reason, long notBeforeNanos, Long busySinceNanos) {
             this.id = id;
             this.reason = reason;
-            this.enqueuedNanos = enqueuedNanos;
             this.notBeforeNanos = notBeforeNanos;
+            this.busySinceNanos = busySinceNanos;
         }
     }
 
-    private static final long MAX_AGE_NANOS = TimeUnit.SECONDS.toNanos(30);
+    /**
+     * How long to try again for a player whose last sync is still running. Waiting for one's turn has no limit: with three players
+     * a second, everybody after the 90th would otherwise never hear of a reload.
+     */
+    private static final long MAX_BUSY_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final long RETRY_DELAY_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
 
     private final Worker worker;
@@ -115,13 +128,10 @@ final class ResyncQueue {
         synchronized (this) {
             Entry existing = pending.get(player);
             if (existing == null) {
-                pending.put(player, new Entry(player, reason, now, notBefore));
+                pending.put(player, new Entry(player, reason, notBefore, null));
                 return;
             }
-            boolean moreUrgent = reason.priority < existing.reason.priority;
-            boolean noLongerSkippable = reason.priority == existing.reason.priority
-                    && !reason.skippable() && existing.reason.skippable();
-            if (moreUrgent || noLongerSkippable) {
+            if (reason.beats(existing.reason)) {
                 existing.reason = reason;
             }
             if (notBefore < existing.notBeforeNanos) {
@@ -172,7 +182,7 @@ final class ResyncQueue {
             Iterator<Entry> it = pending.values().iterator();
             while (it.hasNext()) {
                 Entry e = it.next();
-                if (now - e.enqueuedNanos > MAX_AGE_NANOS) {
+                if (e.busySinceNanos != null && now - e.busySinceNanos > MAX_BUSY_NANOS) {
                     it.remove();
                     droppedTotal.incrementAndGet();
                 }
@@ -211,11 +221,13 @@ final class ResyncQueue {
                 case SKIPPED -> bucket.refund(1.0d);
                 case RETRY -> {
                     bucket.refund(1.0d);
-                    long retryAt = nanoClock.getAsLong() + RETRY_DELAY_NANOS;
+                    Long busySince = e.busySinceNanos != null ? e.busySinceNanos : Long.valueOf(now);
                     synchronized (this) {
-                        if (!pending.containsKey(e.id) && retryAt - e.enqueuedNanos <= MAX_AGE_NANOS) {
-                            Entry again = new Entry(e.id, e.reason, e.enqueuedNanos, retryAt);
-                            pending.put(e.id, again);
+                        Entry newer = pending.get(e.id);
+                        if (newer == null) {
+                            pending.put(e.id, new Entry(e.id, e.reason, nanoClock.getAsLong() + RETRY_DELAY_NANOS, busySince));
+                        } else if (e.reason.beats(newer.reason)) {
+                            newer.reason = e.reason;
                         }
                     }
                 }

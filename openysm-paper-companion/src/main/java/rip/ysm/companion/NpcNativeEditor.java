@@ -99,9 +99,22 @@ final class NpcNativeEditor {
         out.put(key, text.length() > 4096 ? text.substring(0, 4096) : text);
     }
 
+    /**
+     * FancyNpcs saves nothing until it has read its whole file, and does not say so. When it stops at an entry (a name that is
+     * there twice, for example) that lasts until the next start, and all that was changed in between is lost.
+     *
+     * @return why nothing can be changed now, or null
+     */
+    static String cannotSave() {
+        return api().getNpcManager().isLoaded() ? null
+                : "没有改：FancyNpcs 没读完 npcs.yml，存不了盘。请看控制台的报错（常见是两个 NPC 同名），改好后重启";
+    }
+
     static String configure(Player player, String npcName, String key, String value,
                             Consumer<Integer> clearModel) {
         if (!player.hasPermission("openysm.npc.admin")) return "需要 openysm.npc.admin 权限";
+        String cannotSave = key.equals("teleport") ? null : cannotSave(); // that one changes nothing
+        if (cannotSave != null) return cannotSave;
         if (!safe(npcName, 128) || npcName.isBlank() || !safe(key, 128) || !safe(value, 4096)) return "字段过长或含控制字符";
         try {
             if (key.equals("create")) {
@@ -145,7 +158,7 @@ final class NpcNativeEditor {
                     permission(player, "equipment.clear"); confirm(value);
                     for (NpcEquipmentSlot slot : NpcEquipmentSlot.values())
                         change(player, npc, NpcModifyEvent.NpcModification.EQUIPMENT, new Object[]{slot, new ItemStack(Material.AIR)});
-                    d.getEquipment().clear();
+                    takeOff(d);
                 }
                 case "rotate" -> {
                     permission(player, "rotate");
@@ -226,7 +239,7 @@ final class NpcNativeEditor {
                     // setType clears attributes per FancyNpcs. Skin stays stored as the explicit fallback.
                     d.setType(type);
                     if (type != EntityType.PLAYER) d.setShowInTab(false);
-                    if (!type.isAlive()) d.getEquipment().clear();
+                    if (!type.isAlive()) takeOff(d);
                     recreate = true;
                 }
                 case "moveHere", "moveTo" -> {
@@ -288,7 +301,8 @@ final class NpcNativeEditor {
         if (api().getNpcManager().getAllNpcs().stream().anyMatch(n -> n.getData().getName().equals(name)))
             throw new IllegalArgumentException("NPC 名称已存在");
         Npc npc = api().getNpcAdapter().apply(new NpcData(name, player.getUniqueId(), player.getLocation().clone()));
-        if (!new NpcCreateEvent(npc, player).callEvent()) throw new IllegalArgumentException("其他插件取消创建");
+        // FancyNpcs' own limit of NPCs per player listens to this event as well, as for its command
+        if (!new NpcCreateEvent(npc, player).callEvent()) throw new IllegalArgumentException("创建被取消：达到 NPC 数量上限，或被其他插件禁止");
         npc.create(); api().getNpcManager().registerNpc(npc); npc.spawnForAll(); api().getNpcManager().saveNpcs(false);
     }
 
@@ -309,8 +323,16 @@ final class NpcNativeEditor {
         original.getAttributes().forEach(copy::addAttribute);
         for (ActionTrigger trigger : ActionTrigger.values()) copy.setActions(trigger, new ArrayList<>(original.getActions(trigger)));
         Npc npc = api().getNpcAdapter().apply(copy);
-        if (!new NpcCreateEvent(npc, player).callEvent()) throw new IllegalArgumentException("其他插件取消复制");
+        if (!new NpcCreateEvent(npc, player).callEvent()) throw new IllegalArgumentException("复制被取消：达到 NPC 数量上限，或被其他插件禁止");
         npc.create(); api().getNpcManager().registerNpc(npc); npc.spawnForAll(); api().getNpcManager().saveNpcs(false);
+    }
+
+    /**
+     * Air in every slot, as FancyNpcs' own clear command does it. FancyNpcs saves and sends only the slots that are in the map:
+     * one that is gone from it stays in the file and is back after a restart, and who sees the NPC goes on seeing it.
+     */
+    private static void takeOff(NpcData d) {
+        d.getEquipment().replaceAll((slot, item) -> new ItemStack(Material.AIR));
     }
 
     private static void equipment(Player player, Npc npc, String slotName, String value) {
@@ -396,6 +418,10 @@ final class NpcNativeEditor {
             throw new IllegalArgumentException("没有添加此动作的权限");
         NpcAction action = api().getActionManager().getActionByName(type);
         if (action == null || action.requiresValue() && argument.isBlank()) throw new IllegalArgumentException("动作类型或参数无效");
+        String blocked = BlockedCommands.find(api().getFancyNpcConfig().getBlockedCommands(), type, argument);
+        if (blocked == BlockedCommands.UNREADABLE)
+            throw new IllegalArgumentException("看不懂消息里点击运行的指令，所以不能保存。请写成 <click:run_command:'/指令'>，指令里不要有反斜杠和尖括号，消息不超过 " + BlockedCommands.MAX_MESSAGE + " 字");
+        if (blocked != null) throw new IllegalArgumentException("FancyNpcs 的设置禁止 NPC 使用指令 " + blocked);
         // wait accepts integer seconds upstream; keep malformed values out of its executor.
         if (type.equals("wait")) integer(argument, 0, 3600);
         if (type.equals("ysm_action_once")) {

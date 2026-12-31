@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.client.animation.molang.functions.ctrl;
 
+import com.elfmcys.yesstevemodel.geckolib3.util.MolangUtils;
 import com.elfmcys.yesstevemodel.geckolib3.core.molang.context.IContext;
 import com.elfmcys.yesstevemodel.geckolib3.core.molang.funciton.entity.LivingEntityFunction;
 import com.elfmcys.yesstevemodel.molang.runtime.ExecutionContext;
@@ -59,7 +60,7 @@ public class Ride extends LivingEntityFunction {
             return strSubstring.equals(key.toString()) ? 1 : 0;
         }
         if (id.startsWith(PREFIX_ITEM_TAG)) {
-            return entityType.builtInRegistryHolder().is(TagKey.create(Registries.ENTITY_TYPE, Identifier.parse(strSubstring))) ? 1 : 0;
+            return entityType.builtInRegistryHolder().is(TagKey.create(Registries.ENTITY_TYPE, MolangUtils.parseId(strSubstring))) ? 1 : 0;
         }
         return 0;
     }

@@ -3,6 +3,7 @@ package rip.ysm.render;
 import com.elfmcys.yesstevemodel.client.perf.YsmPerf;
 import com.elfmcys.yesstevemodel.client.renderer.RenderContext;
 import com.elfmcys.yesstevemodel.geckolib3.geo.NativeModelRenderer;
+import com.elfmcys.yesstevemodel.geckolib3.geo.PoseCache;
 import com.elfmcys.yesstevemodel.geckolib3.geo.render.built.GeoModel;
 import com.elfmcys.yesstevemodel.util.accessors.BufferSourceAccessor;
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -93,16 +94,17 @@ public final class YsmBufferSource implements BufferSourceAccessor {
     }
 
     public boolean tryDeferSkin(PoseStack.Pose pose, GeoModel mesh, float[] boneParams, float[] stateBuffer, int renderPartMask, int packedLight, int packedOverlay, float r, float g, float b, float a, RenderType renderType) {
-        return tryDeferSkin(pose, mesh, boneParams, stateBuffer, renderPartMask, packedLight, packedOverlay, r, g, b, a, renderType, null, 0);
+        return tryDeferSkin(pose, mesh, boneParams, stateBuffer, null, renderPartMask, packedLight, packedOverlay, r, g, b, a, renderType, null, 0);
     }
 
     /**
+     * @param poseCache    the bone matrices kept for the model instance that owns boneParams, or null
      * @param opaqueType   for a model whose texture is flagged translucent: the cutout render type of the same texture, so the (usually
      *                     overwhelming) majority of opaque quads can go through the GPU path while only the few quads that really need
      *                     blending stay on the CPU translucent pass. Null for everything else.
      * @param textureIndex index of the texture in use (selects which quads count as translucent)
      */
-    public boolean tryDeferSkin(PoseStack.Pose pose, GeoModel mesh, float[] boneParams, float[] stateBuffer, int renderPartMask, int packedLight, int packedOverlay, float r, float g, float b, float a, RenderType renderType, @org.jetbrains.annotations.Nullable RenderType opaqueType, int textureIndex) {
+    public boolean tryDeferSkin(PoseStack.Pose pose, GeoModel mesh, float[] boneParams, float[] stateBuffer, PoseCache poseCache, int renderPartMask, int packedLight, int packedOverlay, float r, float g, float b, float a, RenderType renderType, @org.jetbrains.annotations.Nullable RenderType opaqueType, int textureIndex) {
         if (!NativeModelRenderer.fastUsable(mesh)) {
             return false;
         }
@@ -111,7 +113,7 @@ public final class YsmBufferSource implements BufferSourceAccessor {
         frame.mats = rentFloat(bones * 16);
         frame.norms = rentFloat(bones * 9);
         frame.visible = rentBool(bones);
-        if (!NativeModelRenderer.fillFrame(frame, pose, mesh, boneParams, stateBuffer, renderPartMask, packedLight, packedOverlay, r, g, b, a)) {
+        if (!NativeModelRenderer.fillFrame(frame, pose, mesh, boneParams, stateBuffer, poseCache, renderPartMask, packedLight, packedOverlay, r, g, b, a)) {
             recycleNow(frame);
             return false;
         }

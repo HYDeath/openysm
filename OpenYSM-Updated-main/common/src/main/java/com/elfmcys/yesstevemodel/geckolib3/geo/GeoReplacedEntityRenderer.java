@@ -144,9 +144,12 @@ public abstract class GeoReplacedEntityRenderer<TEntity extends Player, T extend
                 float eyeHeight = entity.getEyeHeight(Pose.STANDING) - 0.1f;
                 poseStack.translate((-bedOrientation.getStepX()) * eyeHeight, 0.0f, (-bedOrientation.getStepZ()) * eyeHeight);
             }
+            if (state.scale != 1.0f) { // the attribute "scale", as the game does it for its own models; the previews divide by it
+                poseStack.scale(state.scale, state.scale, state.scale);
+            }
             setupRotations(entity, state, poseStack, modelData.lerpedAge, modelData.lerpBodyRot, partialTick, 1.0f);
             if (t.getEntity().getVehicle() != null) {
-                VehicleCapability.get(t.getEntity().getVehicle()).ifPresent(cap -> {
+                VehicleCapability.findExisting(t.getEntity().getVehicle()).ifPresent(cap -> {
                     Vector3f vector3f = cap.getExpressionOffset();
                     if (vector3f != null) {
                         rip.ysm.compat.mc.Poses.rotate(poseStack, new Quaternionf().rotateZYX(vector3f.z, 0.0f, vector3f.x).invert());

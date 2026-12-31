@@ -101,8 +101,8 @@ public class RangedSliderWidget extends AbstractSliderButton {
     @Override
     public boolean keyPressed(KeyEvent event) {
         int keyCode = event.key();
-        boolean leftDir = keyCode == 80;
-        if (leftDir || keyCode == 79) {
+        boolean leftDir = keyCode == com.mojang.blaze3d.platform.InputConstants.KEY_LEFT;
+        if (leftDir || keyCode == com.mojang.blaze3d.platform.InputConstants.KEY_RIGHT) {
             if (this.minValue > this.maxValue) leftDir = !leftDir;
             float dir = leftDir ? -1F : 1F;
             if (stepSize <= 0D) {

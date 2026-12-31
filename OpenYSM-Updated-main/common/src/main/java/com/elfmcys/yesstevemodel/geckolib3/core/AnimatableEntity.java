@@ -218,6 +218,11 @@ public abstract class AnimatableEntity<TEntity extends Entity> {
         return ClientTickEvent.getRefreshRate();
     }
 
+    /** Whether the moments at which this one is worked out are kept apart from those of the others. Not for the own player, who is alone at the full rate. */
+    public boolean spreadsUpdates() {
+        return this.entity != Minecraft.getInstance().player;
+    }
+
     private static boolean animationDistanceLod() {
         if (GeneralConfig.ANIMATION_DISTANCE_LOD == null) {
             return true;
@@ -329,7 +334,7 @@ public abstract class AnimatableEntity<TEntity extends Entity> {
         }
         event.currentTick = this.seekTime;
         if (!this.animationProcessor.isDisabled()) {
-            this.isTickTriggered |= this.rateLimiter.request(this.seekTime / 20.0f);
+            this.isTickTriggered |= this.rateLimiter.request(this.seekTime / 20.0f, spreadsUpdates());
             boolean z2 = (this.isTickTriggered && !this.hasUpdatedThisTick) || this.wasAnimationActiveLastTick || z;
             boolean z3 = (!z || (this.seekTime == 0.0f && !this.hasUpdatedThisTick)) && this.isTickTriggered && !this.hasUpdatedThisTick;
             resetHeadTracking(this.wasEvaluatedLastFrame);
@@ -402,6 +407,11 @@ public abstract class AnimatableEntity<TEntity extends Entity> {
 
     public void executeExpression(IValue value, boolean isClientPlayer, boolean executeBeforeAnimation, @Nullable Consumer<String> consumer) {
         this.animationProcessor.execute(value, isClientPlayer, executeBeforeAnimation, consumer);
+    }
+
+    /** Runs a script that came in a packet, see {@link AnimationProcessor#executeRemote}. */
+    public void executeRemoteExpression(IValue value) {
+        this.animationProcessor.executeRemote(value);
     }
 
     public IForeignVariableStorage getPropertyGetter() {

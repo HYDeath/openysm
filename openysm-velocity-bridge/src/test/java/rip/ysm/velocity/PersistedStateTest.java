@@ -19,12 +19,28 @@ class PersistedStateTest {
     void keepsOnlyTheNewestSixteenExpressions() {
         PersistedState state = new PersistedState();
         for (int i = 0; i < 40; i++) {
-            assertTrue(state.addExpression("v.x=" + i + ";"));
+            assertTrue(state.addExpression("v.x" + i + "=1;"));
         }
         List<String> snapshot = state.expressionsSnapshot();
         assertEquals(PersistedState.MAX_EXPRESSIONS, snapshot.size());
-        assertEquals("v.x=24;", snapshot.get(0));
-        assertEquals("v.x=39;", snapshot.get(15));
+        assertEquals("v.x24=1;", snapshot.get(0));
+        assertEquals("v.x39=1;", snapshot.get(15));
+    }
+
+    @Test
+    void draggingASliderDoesNotPushOutTheOtherSettings() {
+        PersistedState state = new PersistedState();
+        state.addExpression("v.hat=1");
+        for (int i = 0; i < 60; i++) {
+            assertTrue(state.addExpression("v.size=" + (i - 30) / 10.0f));
+        }
+        state.addExpression("v.hat=0;");
+        state.addExpression("v.hat=v.hat+1;");
+        state.addExpression("v.hat=v.hat+1;");
+        state.addExpression("v.size=1;v.hat=1;");
+        state.addExpression("v.size=2;v.hat=2;");
+        assertEquals(List.of("v.hat=1", "v.size=2.9", "v.hat=0;", "v.hat=v.hat+1;", "v.hat=v.hat+1;", "v.size=1;v.hat=1;", "v.size=2;v.hat=2;"),
+                state.expressionsSnapshot());
     }
 
     @Test

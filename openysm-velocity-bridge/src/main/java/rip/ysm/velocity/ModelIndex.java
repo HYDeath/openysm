@@ -1,54 +1,44 @@
 package rip.ysm.velocity;
 
-import com.elfmcys.yesstevemodel.resource.YSMBinaryDeserializer;
-import com.elfmcys.yesstevemodel.resource.YSMBinarySerializer;
-import com.elfmcys.yesstevemodel.resource.YSMFolderDeserializer;
+import com.elfmcys.yesstevemodel.resource.ModelLimits;
+import com.elfmcys.yesstevemodel.resource.ModelLimits.Limits;
 import com.elfmcys.yesstevemodel.resource.pojo.RawYsmModel;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import rip.ysm.security.YSMByteBuf;
+import rip.ysm.library.CacheFolder;
+import rip.ysm.library.ModelFiles;
+import rip.ysm.library.ModelFolder;
+import rip.ysm.library.ServerKey;
 import rip.ysm.security.YsmCrypt;
 
-import javax.crypto.Cipher;
-import javax.crypto.SecretKey;
-import javax.crypto.spec.IvParameterSpec;
-import javax.crypto.spec.SecretKeySpec;
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
-import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
 import java.util.zip.CRC32;
-import java.util.zip.DataFormatException;
-import java.util.zip.Inflater;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 
 /**
  * Loads and caches the OpenYSM server model index from {@code <dataRoot>/config/yes_steve_model}.
@@ -66,14 +56,18 @@ import java.util.zip.ZipInputStream;
 final class ModelIndex {
 
     /** Bump when the remembered data (hashes, catalog contents) would be computed differently. */
-    private static final int MEMO_SCHEMA = 4;
+    private static final int MEMO_SCHEMA = 6;
     private static final long PARSE_PAUSE_MILLIS = 2L;
 
     record ServerModelEntry(String modelId, long hash1, long hash2, boolean customSkin, boolean auth) {
     }
 
     record PackEntry(String path, byte[] iconData, int iconWidth, int iconHeight,
-                     String name, String description, Map<String, Map<String, String>> lang) {
+                     String name, String description, Map<String, Map<String, String>> lang, boolean auth) {
+        /** A folder of private models is nobody's business who gets none of them: its name and its cover say whose they are. */
+        boolean isFor(List<ServerModelEntry> allowed) {
+            return !auth || allowed.stream().anyMatch(model -> model.modelId().startsWith(path));
+        }
     }
 
     /** One finished reload, for logging and {@code /ysmbridge status}. */
@@ -103,12 +97,14 @@ final class ModelIndex {
             return lengths.get(animation);
         }
 
+        /** Null also for a name that is too long: every player on the server would be sent it, and clients take 32,767 characters at most. */
         String resolve(String category, int index) {
             List<String> list = classifiedAnimations.get(category);
             if (list == null || list.isEmpty()) {
                 list = defaultAnimations;
             }
-            return index >= 0 && index < list.size() ? list.get(index) : null;
+            String name = index >= 0 && index < list.size() ? list.get(index) : null;
+            return name == null || name.length() > OpenYSMVelocityBridge.MAX_ANIMATION_NAME_LENGTH ? null : name;
         }
 
         /** TRUE: keeps playing until stopped. FALSE: one-shot. null: not known. */
@@ -126,10 +122,31 @@ final class ModelIndex {
 
     /** What is remembered about one source file between reloads. */
     private record Remembered(long mtime, long size, long hash1, long hash2, long cacheSize, long cacheMtime,
-                              AnimationCatalog catalog) {
+                              String sum, AnimationCatalog catalog) {
     }
 
     private record Failure(long mtime, long size, String reason) {
+    }
+
+    /**
+     * The models of the last reload, and what was wrong with it. Whoever asks for both must look at the same one: in between, a model
+     * that comes back would be neither in the list nor missing.
+     *
+     * @param missing         models whose files are there, but could not be used
+     * @param complete        false: not all of the folders could be seen
+     * @param missingPrivate  those of {@code missing} that are private
+     * @param privateComplete false: not all of the private folders could be seen
+     */
+    record Listed(Map<String, ServerModelEntry> byId, Set<String> missing, boolean complete, Set<String> missingPrivate, boolean privateComplete) {
+        /** True as well while the list is empty (it is not read yet, or the folders cannot be read), and for the model that is part of the mod. */
+        boolean has(String id) {
+            return byId.isEmpty() || byId.containsKey(id) || id.equals("default");
+        }
+
+        /** This model is not in the list, but that does not mean that somebody took it away. */
+        boolean isMissingForNow(String id) {
+            return !complete || missing.contains(id);
+        }
     }
 
     private final Logger logger;
@@ -137,20 +154,28 @@ final class ModelIndex {
     private final Path cacheServerDir; // .../cache/server
 
     private volatile byte[] serverKey = new byte[56];
+    private boolean hasServerKey;
     private volatile List<ServerModelEntry> serverModels = List.of();
-    private volatile Map<String, ServerModelEntry> serverModelById = Map.of();
+    private volatile Listed listed = new Listed(Map.of(), Set.of(), true, Set.of(), true);
     private volatile List<PackEntry> modelPacks = List.of();
     private volatile Map<String, AnimationCatalog> animationsByModel = Map.of();
     private volatile long modelIndexHash;
     private volatile long modelPacksHash;
     private volatile ReloadReport lastReport;
     private volatile List<String> failureSummaries = List.of();
+    /** Cache file name -> the model it is made from. */
+    private volatile Map<String, SourceFile> sourceByCache = Map.of();
+    /** Cache file name -> SHA-256 of what is in it, as a client reads it. */
+    private volatile Map<String, byte[]> sumByCache = Map.of();
+    /** Cache files that could not be written again, so that each is reported once. */
+    private final Set<String> reportedMissing = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private volatile boolean ready;
+    /** Cache files that a player is still to get. */
+    private volatile java.util.function.Predicate<String> inUse = name -> false;
 
     // Reload-to-reload memory. Only touched inside the synchronized methods below.
     private Map<String, Remembered> memo = new HashMap<>();
     private Map<String, Failure> failed = new HashMap<>();
-    private final Map<String, long[]> verifiedCaches = new HashMap<>();
     private boolean memoLoaded;
     private String memoKey = "";
 
@@ -158,6 +183,15 @@ final class ModelIndex {
         this.logger = logger;
         this.ysmRoot = ysmRoot;
         this.cacheServerDir = ysmRoot.resolve("cache").resolve("server");
+    }
+
+    void setInUse(java.util.function.Predicate<String> inUse) {
+        this.inUse = inUse;
+    }
+
+    /** SHA-256 of what this model is once it is on a client, or null when that is not known. */
+    byte[] contentSum(ServerModelEntry entry) {
+        return sumByCache.get(cacheName(entry.hash1(), entry.hash2()));
     }
 
     byte[] serverKey() {
@@ -169,7 +203,7 @@ final class ModelIndex {
     }
 
     Map<String, ServerModelEntry> serverModelById() {
-        return serverModelById;
+        return listed.byId();
     }
 
     /** Per-model animation catalog (modelId -> default + classified animation names). */
@@ -191,6 +225,10 @@ final class ModelIndex {
 
     Path cacheServerDir() {
         return cacheServerDir;
+    }
+
+    Listed listed() {
+        return listed;
     }
 
     /** True once the first reload has finished (before that the index is empty). */
@@ -236,29 +274,33 @@ final class ModelIndex {
             // every model hash depends on the server key: nothing remembered under another key is valid
             memo.clear();
             failed.clear();
-            verifiedCaches.clear();
             memoKey = keyFingerprint;
         }
         long previousPacksHash = modelPacksHash;
         long previousIndexHash = modelIndexHash;
-        Set<String> previousIds = new HashSet<>(serverModelById.keySet());
+        Set<String> previousIds = new HashSet<>(listed.byId().keySet());
         long t1 = System.nanoTime();
         reloadModelPacks();
         modelPacksHash = calculatePacksHash(modelPacks);
         long t2 = System.nanoTime();
 
         List<SourceFile> sources = new ArrayList<>();
-        collectSources(ysmRoot.resolve("built"), false, sources);
-        collectSources(ysmRoot.resolve("custom"), false, sources);
-        collectSources(ysmRoot.resolve("auth"), true, sources);
+        boolean allSeen = collectSources(ysmRoot.resolve("built"), false, sources)
+                & collectSources(ysmRoot.resolve("custom"), false, sources);
+        boolean allPrivateSeen = collectSources(ysmRoot.resolve("auth"), true, sources);
+        allSeen &= allPrivateSeen;
 
         Map<String, Remembered> newMemo = new HashMap<>();
         Map<String, Failure> newFailed = new HashMap<>();
         List<ServerModelEntry> loaded = new ArrayList<>();
         Map<String, ServerModelEntry> loadedById = new HashMap<>();
         Map<String, AnimationCatalog> loadedAnimations = new HashMap<>();
+        Map<String, SourceFile> loadedSources = new HashMap<>();
+        Map<String, byte[]> loadedSums = new HashMap<>();
         Properties manifest = new Properties();
         List<String> newFailures = new ArrayList<>();
+        Set<String> nowMissing = new HashSet<>();
+        Set<String> nowMissingPrivate = new HashSet<>();
         List<String> summaries = new ArrayList<>();
         int parsed = 0;
         int reused = 0;
@@ -272,6 +314,10 @@ final class ModelIndex {
             if (knownFailure != null && knownFailure.mtime() == source.mtime() && knownFailure.size() == source.size()) {
                 newFailed.put(key, knownFailure);
                 summaries.add(key + ": " + knownFailure.reason());
+                nowMissing.add(modelIdFor(source.baseDir(), source.path()));
+                if (source.auth()) {
+                    nowMissingPrivate.add(modelIdFor(source.baseDir(), source.path()));
+                }
                 failedUnchanged++;
                 continue;
             }
@@ -282,30 +328,50 @@ final class ModelIndex {
                 reused++;
             }
             if (entry == null) {
+                CopyOnWriteArrayList<String> without = new CopyOnWriteArrayList<>();
                 try {
-                    RawYsmModel raw = readRawModel(source.path());
-                    if (raw == null || raw.properties == null || raw.properties.sha256 == null || raw.properties.sha256.isEmpty()) {
-                        Failure f = new Failure(source.mtime(), source.size(), "no model hash (empty or unsupported file)");
-                        newFailed.put(key, f);
-                        summaries.add(key + ": " + f.reason());
-                        failedNow++;
-                        continue;
-                    }
+                    RawYsmModel raw = ModelFiles.read(source.path(), Limits.OWN, without);
                     long[] hashes = YsmCrypt.calculateModelHashes(raw.properties.sha256, serverKey);
                     Path cacheFile = cacheFile(hashes[0], hashes[1]);
-                    if (!(Files.isRegularFile(cacheFile) && verifyCacheFile(cacheFile, hashes[0], hashes[1]))) {
-                        writeAtomically(cacheFile, serializeCache(raw, hashes[0], hashes[1]));
+                    byte[] content = ModelFiles.contentOf(raw, Limits.OWN);
+                    byte[] sum = ModelFiles.sha256(content);
+                    // the hashes come from a text in the file that may be a lie: a file must not take the place of another one
+                    byte[] same = loadedSums.get(cacheName(hashes[0], hashes[1]));
+                    if (same != null && !Arrays.equals(same, sum)) {
+                        logger.info("[OpenYSM] The model " + key + " says that it is the same as "
+                                + sourceKey(loadedSources.get(cacheName(hashes[0], hashes[1])).path()) + ", but there is something else in it; it is kept apart");
+                    }
+                    // A file of a player never gets the name that it claims: a released client that has it would take it for the real one later.
+                    if (same == null ? source.auth() : !Arrays.equals(same, sum)) {
+                        hashes = YsmCrypt.calculateModelHashes(raw.properties.sha256 + HexFormat.of().formatHex(sum), serverKey);
+                        cacheFile = cacheFile(hashes[0], hashes[1]);
+                    }
+                    if (!Arrays.equals(sum, sumOfCache(cacheFile, hashes))) {
+                        CacheFolder.write(cacheFile, ModelFiles.makeCache(content, serverKey, hashes[0], hashes[1], Limits.OWN).file());
                         generated++;
                     }
                     BasicFileAttributes attrs = Files.readAttributes(cacheFile, BasicFileAttributes.class);
-                    verifiedCaches.put(cacheFile.getFileName().toString(), new long[]{attrs.size(), attrs.lastModifiedTime().toMillis()});
-                    entry = new Remembered(source.mtime(), source.size(), hashes[0], hashes[1], attrs.size(),
-                            attrs.lastModifiedTime().toMillis(), buildCatalog(raw));
+                    // no file has the time or the size -1: the next reload reads the model again, whatever its files look like then
+                    entry = new Remembered(without.isEmpty() ? source.mtime() : -1L, without.isEmpty() ? source.size() : -1L, hashes[0], hashes[1], attrs.size(),
+                            attrs.lastModifiedTime().toMillis(), HexFormat.of().formatHex(sum), buildCatalog(raw));
                     parsed++;
-                } catch (Exception e) {
-                    String reason = String.valueOf(e.getMessage());
-                    Failure f = new Failure(source.mtime(), source.size(), reason);
-                    newFailed.put(key, f);
+                    if (!without.isEmpty()) {
+                        logger.warning("[OpenYSM] The model " + key + " is used without a part of its files: " + ModelFiles.list(without));
+                    }
+                    if (raw.mainEntity != null && raw.mainEntity.textures.keySet().stream().anyMatch(name -> name.length() > ModelSwitchPacer.MAX_NAME_LENGTH)) {
+                        logger.warning("[OpenYSM] Model " + key + " has a texture name longer than " + ModelSwitchPacer.MAX_NAME_LENGTH + " characters; players cannot pick that texture");
+                    }
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException("the reload was stopped");
+                } catch (Throwable e) { // this file costs only itself
+                    String reason = ModelLimits.reason(e) + (without.isEmpty() ? "" : "; " + ModelFiles.list(without));
+                    if (ModelFiles.isFaultOfTheFile(e) && without.isEmpty()) {
+                        newFailed.put(key, new Failure(source.mtime(), source.size(), reason));
+                    } // else the next reload tries again
+                    nowMissing.add(modelIdFor(source.baseDir(), source.path()));
+                    if (source.auth()) {
+                        nowMissingPrivate.add(modelIdFor(source.baseDir(), source.path()));
+                    }
                     summaries.add(key + ": " + reason);
                     failedNow++;
                     String line = "Failed to index model " + key + ": " + reason;
@@ -323,6 +389,8 @@ final class ModelIndex {
                     id.equals("misc/1_alex") || id.equals("misc/2_steve"), source.auth());
             loaded.add(serverEntry);
             loadedById.put(id, serverEntry);
+            loadedSources.putIfAbsent(cacheName(entry.hash1(), entry.hash2()), source);
+            loadedSums.putIfAbsent(cacheName(entry.hash1(), entry.hash2()), HexFormat.of().parseHex(entry.sum()));
             if (entry.catalog() != null) {
                 loadedAnimations.put(id, entry.catalog());
             }
@@ -347,14 +415,23 @@ final class ModelIndex {
 
         memo = newMemo;
         failed = newFailed;
+        sourceByCache = Map.copyOf(loadedSources);
+        sumByCache = Map.copyOf(loadedSums);
+        reportedMissing.clear();
         serverModels = newModels;
-        serverModelById = Map.copyOf(loadedById);
+        listed = new Listed(Map.copyOf(loadedById), Set.copyOf(nowMissing), allSeen, Set.copyOf(nowMissingPrivate), allPrivateSeen);
         animationsByModel = Map.copyOf(loadedAnimations);
         modelIndexHash = newIndexHash;
         failureSummaries = List.copyOf(summaries);
         saveServerCacheManifest(manifest);
         savePersistedMemo();
         ready = true;
+        if (allSeen && !newModels.isEmpty()) { // else a folder may only be out of reach for now
+            long[] removedFiles = cleanOrphanCaches();
+            if (removedFiles[0] > 0L) {
+                logger.info("[OpenYSM] Removed " + removedFiles[0] + " cache files of models that are not here any more (" + removedFiles[1] + " KB)");
+            }
+        }
 
         boolean indexChanged = newIndexHash != previousIndexHash;
         boolean packsChanged = modelPacksHash != previousPacksHash;
@@ -379,8 +456,62 @@ final class ModelIndex {
         return ysmRoot.relativize(path).toString().replace('\\', '/');
     }
 
+    static String cacheName(long hash1, long hash2) {
+        return CacheFolder.fileName(hash1, hash2);
+    }
+
     private Path cacheFile(long hash1, long hash2) {
-        return cacheServerDir.resolve(String.format("%016x%016x", hash1, hash2));
+        return cacheServerDir.resolve(cacheName(hash1, hash2));
+    }
+
+    /**
+     * Writes the cache file of a listed model again after somebody deleted it: whoever asked for it would wait for it for good.
+     * Does not wait for a running reload. Logs once per file why it is not possible.
+     */
+    boolean restoreCache(String name) {
+        SourceFile source = sourceByCache.get(name);
+        String reason;
+        if (source == null) {
+            reason = "it belongs to no model in the list";
+        } else {
+            try {
+                ModelFiles.Cache cache = ModelFiles.makeCache(ModelFiles.read(source.path(), Limits.OWN), serverKey,
+                        Long.parseUnsignedLong(name.substring(0, 16), 16), Long.parseUnsignedLong(name.substring(16), 16), Limits.OWN);
+                if (Arrays.equals(cache.sum(), sumByCache.get(name))) {
+                    CacheFolder.write(cacheServerDir.resolve(name), cache.file());
+                    logger.info("[OpenYSM] The cache file of model " + sourceKey(source.path()) + " was missing or could not be read, and is there again");
+                    return true;
+                }
+                reason = "the model was changed since the last reload";
+            } catch (Throwable e) {
+                reason = e.toString();
+            }
+        }
+        if (reportedMissing.add(name)) {
+            logger.warning("[OpenYSM] The cache file " + name + (source == null ? "" : " of model " + sourceKey(source.path()))
+                    + " is missing and cannot be written again: " + reason);
+        }
+        return false;
+    }
+
+    /** The names of the textures of a model in the list, its default one first. Reads the file; empty when that is not possible. */
+    List<String> texturesOf(String modelId) {
+        ServerModelEntry entry = listed.byId().get(modelId);
+        SourceFile source = entry == null ? null : sourceByCache.get(cacheName(entry.hash1(), entry.hash2()));
+        if (source == null) {
+            return List.of();
+        }
+        try {
+            RawYsmModel raw = ModelFiles.read(source.path(), Limits.OWN);
+            List<String> names = new ArrayList<>(raw.mainEntity.textures.keySet());
+            if (names.remove(raw.properties.defaultTexture)) {
+                names.add(0, raw.properties.defaultTexture);
+            }
+            return names;
+        } catch (Throwable e) {
+            logger.warning("[OpenYSM] The textures of the model " + modelId + " cannot be read: " + ModelLimits.reason(e));
+            return List.of();
+        }
     }
 
     /** The cache file for a remembered entry exists and has the size/mtime it had when it was generated and verified. */
@@ -388,73 +519,29 @@ final class ModelIndex {
         Path file = cacheFile(r.hash1(), r.hash2());
         try {
             BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
-            if (!attrs.isRegularFile() || attrs.size() != r.cacheSize() || attrs.lastModifiedTime().toMillis() != r.cacheMtime()) {
-                return false;
-            }
-            verifiedCaches.put(file.getFileName().toString(), new long[]{attrs.size(), attrs.lastModifiedTime().toMillis()});
-            return true;
+            return attrs.isRegularFile() && attrs.size() == r.cacheSize() && attrs.lastModifiedTime().toMillis() == r.cacheMtime();
         } catch (IOException e) {
             return false;
         }
     }
 
-    private boolean verifyCacheFile(Path file, long hash1, long hash2) throws IOException {
-        BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
-        long[] known = verifiedCaches.get(file.getFileName().toString());
-        if (known != null && known[0] == attrs.size() && known[1] == attrs.lastModifiedTime().toMillis()) {
-            return true;
+    /** Null when there is no such file or it cannot be used, so that it has to be made. */
+    private byte[] sumOfCache(Path file, long[] hashes) throws InterruptedException {
+        if (!Files.isRegularFile(file)) {
+            return null;
         }
-        return YsmCrypt.verifyServerCache(Files.readAllBytes(file), hash1, hash2);
-    }
-
-    private byte[] serializeCache(RawYsmModel raw, long hash1, long hash2) throws Exception {
-        try (YSMByteBuf serialized = YSMBinarySerializer.serialize(raw, 32, true)) {
-            io.netty.buffer.ByteBuf buf = serialized.getRawBuf();
-            if (buf.hasArray()) {
-                return YsmCrypt.encryptServerCache(buf.array(),
-                        buf.arrayOffset() + buf.readerIndex(), buf.readableBytes(), serverKey, hash1, hash2);
-            }
-            return YsmCrypt.encryptServerCache(serialized.toArray(), serverKey, hash1, hash2);
-        }
-    }
-
-    /** A crash in the middle of a write must never leave a truncated cache file that clients would download. */
-    private static void writeAtomically(Path target, byte[] data) throws IOException {
-        Files.createDirectories(target.getParent());
-        Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
-        Files.write(tmp, data);
         try {
-            Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            return ModelFiles.openCache(Files.readAllBytes(file), serverKey, hashes[0], hashes[1], Limits.OWN).sum();
+        } catch (InterruptedException e) {
+            throw e;
+        } catch (Exception e) {
+            return null;
         }
     }
 
     private void loadServerKey() {
-        Path index = ysmRoot.resolve("cache").resolve("server_index");
-        try {
-            JsonObject json = JsonParser.parseString(Files.readString(index, StandardCharsets.UTF_8)).getAsJsonObject();
-            byte[] key = Base64.getDecoder().decode(json.get("server_key").getAsString());
-            if (key.length == 56) {
-                serverKey = key;
-                return;
-            }
-        } catch (NoSuchFileException e) {
-            logger.info("[OpenYSM] No server key yet, generating one");
-        } catch (Exception e) {
-            logger.warning("[OpenYSM] Failed to read server key, generating a stable replacement: " + e.getMessage());
-        }
-        try {
-            byte[] key = new byte[56];
-            new SecureRandom().nextBytes(key);
-            JsonObject json = new JsonObject();
-            json.addProperty("server_key", Base64.getEncoder().encodeToString(key));
-            Files.createDirectories(index.getParent());
-            Files.writeString(index, new GsonBuilder().setPrettyPrinting().create().toJson(json), StandardCharsets.UTF_8);
-            serverKey = key;
-        } catch (Exception e) {
-            logger.warning("[OpenYSM] Failed to write generated server key: " + e.getMessage());
-        }
+        serverKey = ServerKey.load(ysmRoot.resolve("cache").resolve("server_index"), hasServerKey ? serverKey : null, logger);
+        hasServerKey = true;
     }
 
     private long calculateModelIndexHash(List<ServerModelEntry> entries) {
@@ -493,48 +580,28 @@ final class ModelIndex {
         return h;
     }
 
-    /** Lists every model source below {@code baseDir}, sorted by relative path, with a change fingerprint. */
-    private void collectSources(Path baseDir, boolean auth, List<SourceFile> out) {
-        if (!Files.isDirectory(baseDir)) {
-            return;
+    /** Adds every model source below {@code baseDir}. False: not all could be seen; what was known there and still has its file is kept then. */
+    private boolean collectSources(Path baseDir, boolean auth, List<SourceFile> out) {
+        ModelFolder.Scan scan = ModelFolder.scan(baseDir, logger);
+        List<SourceFile> sources = new ArrayList<>();
+        Set<Path> found = new HashSet<>();
+        for (ModelFolder.Found model : scan.models()) {
+            found.add(model.path());
+            Remembered before = model.whole() ? null : memo.get(sourceKey(model.path()));
+            sources.add(before == null ? new SourceFile(baseDir, model.path(), auth, model.modified(), model.size())
+                    : new SourceFile(baseDir, model.path(), auth, before.mtime(), before.size()));
         }
-        try (Stream<Path> stream = Files.walk(baseDir)) {
-            List<Path> paths = stream.filter(this::isModelSource)
-                    .sorted(Comparator.comparing(p -> baseDir.relativize(p).toString().replace('\\', '/')))
-                    .toList();
-            for (Path path : paths) {
-                try {
-                    long[] fingerprint = path.getFileName().toString().equals("ysm.json")
-                            ? folderFingerprint(path.getParent())
-                            : fileFingerprint(path);
-                    out.add(new SourceFile(baseDir, path, auth, fingerprint[0], fingerprint[1]));
-                } catch (IOException e) {
-                    logger.warning("[OpenYSM] Cannot stat model source " + path + ": " + e.getMessage());
-                }
-            }
-        } catch (IOException e) {
-            logger.warning("[OpenYSM] Failed to scan models in " + baseDir + ": " + e.getMessage());
-        }
-    }
-
-    private static long[] fileFingerprint(Path path) throws IOException {
-        BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
-        return new long[]{attrs.lastModifiedTime().toMillis(), attrs.size()};
-    }
-
-    /** A folder-style model changes when ANY file in its folder changes, so fingerprint the whole folder. */
-    private static long[] folderFingerprint(Path dir) throws IOException {
-        long[] result = {0L, 0L};
-        try (Stream<Path> files = Files.walk(dir)) {
-            for (Path p : (Iterable<Path>) files::iterator) {
-                BasicFileAttributes attrs = Files.readAttributes(p, BasicFileAttributes.class);
-                if (attrs.isRegularFile()) {
-                    result[0] = Math.max(result[0], attrs.lastModifiedTime().toMillis());
-                    result[1] += attrs.size();
+        if (!scan.complete()) {
+            for (Map.Entry<String, Remembered> entry : memo.entrySet()) {
+                Path path = ysmRoot.resolve(entry.getKey());
+                if (path.startsWith(baseDir) && !found.contains(path) && !Files.notExists(path)) {
+                    sources.add(new SourceFile(baseDir, path, auth, entry.getValue().mtime(), entry.getValue().size()));
                 }
             }
         }
-        return result;
+        sources.sort(Comparator.comparing(source -> baseDir.relativize(source.path()).toString().replace('\\', '/')));
+        out.addAll(sources);
+        return scan.complete();
     }
 
     /**
@@ -616,49 +683,17 @@ final class ModelIndex {
         return rel;
     }
 
-    private boolean isModelSource(Path path) {
-        String name = path.getFileName().toString();
-        if (name.equals("ysm.json")) {
-            return true;
-        }
-        return Files.isRegularFile(path) && name.endsWith(".ysm");
-    }
-
     /**
-     * Deletes server cache files that no model in the current index refers to (left behind when a
-     * model changed or was removed). Cache files are regenerated on demand, so this is always safe.
+     * Deletes the files in {@code cache/server} that belong to no model in the index (left behind when a model changed or was
+     * removed), and what an interrupted write left there an hour ago or more. A file that a player is still to get stays until
+     * the next time. Other names are not touched.
      *
      * @return {fileCount, kilobytes}
      */
     synchronized long[] cleanOrphanCaches() {
-        Set<String> keep = new HashSet<>();
-        for (ServerModelEntry entry : serverModels) {
-            keep.add(String.format("%016x%016x", entry.hash1(), entry.hash2()));
-        }
-        long count = 0L;
-        long bytes = 0L;
-        if (Files.isDirectory(cacheServerDir)) {
-            try (Stream<Path> stream = Files.list(cacheServerDir)) {
-                for (Path p : (Iterable<Path>) stream::iterator) {
-                    String name = p.getFileName().toString();
-                    if (!Files.isRegularFile(p) || keep.contains(name) || !name.matches("[0-9a-f]{32}")) {
-                        continue;
-                    }
-                    try {
-                        long size = Files.size(p);
-                        Files.delete(p);
-                        verifiedCaches.remove(name);
-                        count++;
-                        bytes += size;
-                    } catch (IOException e) {
-                        logger.warning("[OpenYSM] Could not delete orphan cache " + name + ": " + e.getMessage());
-                    }
-                }
-            } catch (IOException e) {
-                logger.warning("[OpenYSM] Could not list " + cacheServerDir + ": " + e.getMessage());
-            }
-        }
-        return new long[]{count, bytes / 1024L};
+        Set<String> listed = sumByCache.keySet();
+        long[] removed = CacheFolder.clean(cacheServerDir, name -> listed.contains(name) || inUse.test(name), logger);
+        return new long[]{removed[0], removed[1] / 1024L};
     }
 
     // ---- reload-to-reload memory on disk ----
@@ -714,7 +749,7 @@ final class ModelIndex {
                 }
                 loadedMemo.put(e.getKey(), new Remembered(o.get("mtime").getAsLong(), o.get("size").getAsLong(),
                         Long.parseUnsignedLong(o.get("h1").getAsString(), 16), Long.parseUnsignedLong(o.get("h2").getAsString(), 16),
-                        o.get("cacheSize").getAsLong(), o.get("cacheMtime").getAsLong(), catalog));
+                        o.get("cacheSize").getAsLong(), o.get("cacheMtime").getAsLong(), o.get("sum").getAsString(), catalog));
             }
             memo = loadedMemo;
             memoKey = serverKeyFingerprint();
@@ -739,6 +774,7 @@ final class ModelIndex {
                 o.addProperty("h2", String.format("%016x", r.hash2()));
                 o.addProperty("cacheSize", r.cacheSize());
                 o.addProperty("cacheMtime", r.cacheMtime());
+                o.addProperty("sum", r.sum());
                 if (r.catalog() != null) {
                     JsonObject c = new JsonObject();
                     JsonArray defaults = new JsonArray();
@@ -766,163 +802,10 @@ final class ModelIndex {
                 entries.add(e.getKey(), o);
             }
             root.add("entries", entries);
-            writeAtomically(memoFile(), new GsonBuilder().create().toJson(root).getBytes(StandardCharsets.UTF_8));
+            CacheFolder.write(memoFile(), new GsonBuilder().create().toJson(root).getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
             logger.warning("[OpenYSM] Failed to save " + memoFile().getFileName() + ": " + e.getMessage());
         }
-    }
-
-    // ---- model source parsing ----
-
-    private RawYsmModel readRawModel(Path path) throws Exception {
-        if (path.getFileName().toString().equals("ysm.json")) {
-            try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(path.getParent())) {
-                return deserializer.deserialize();
-            }
-        }
-        byte[] raw = Files.readAllBytes(path);
-        int ysmCryptoVersion = ysmCryptoVersion(raw);
-        if (ysmCryptoVersion == 1 || ysmCryptoVersion == 2) {
-            try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(readLegacyYsmFiles(raw, ysmCryptoVersion))) {
-                return deserializer.deserialize();
-            }
-        }
-        if (ysmCryptoVersion == 3) {
-            byte[] decrypted = YsmCrypt.decryptYsmFile(raw);
-            try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(decrypted)) {
-                RawYsmModel model = deserializer.deserializeKeepOpen();
-                deserializer.parseYSMFooter(model);
-                return model;
-            }
-        }
-        try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(readZipFiles(raw))) {
-            return deserializer.deserialize();
-        }
-    }
-
-    private int ysmCryptoVersion(byte[] data) {
-        if (data.length >= 8 && data[0] == (byte) 0xEF && data[1] == (byte) 0xBB && data[2] == (byte) 0xBF
-                && data[3] == 0x59 && data[4] == 0x53 && data[5] == 0x47 && data[6] == 0x50) {
-            return 3;
-        }
-        if (data.length >= 8 && data[0] == 0x59 && data[1] == 0x53 && data[2] == 0x47 && data[3] == 0x50) {
-            int version = readBigEndianInt(data, 4);
-            if (version == 1 || version == 2) {
-                return version;
-            }
-        }
-        return -1;
-    }
-
-    private Map<String, byte[]> readZipFiles(byte[] raw) throws IOException {
-        Map<String, byte[]> files = new HashMap<>();
-        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(raw))) {
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                if (!entry.isDirectory()) {
-                    files.put(entry.getName().replace('\\', '/'), zip.readAllBytes());
-                }
-                zip.closeEntry();
-            }
-        }
-        return files;
-    }
-
-    // ---- legacy (v1/v2) .ysm parsing, ported verbatim from the Folia bridge ----
-
-    private Map<String, byte[]> readLegacyYsmFiles(byte[] data, int version) throws Exception {
-        if (data.length < 24) {
-            return Map.of();
-        }
-        byte[] expectedMd5 = Arrays.copyOfRange(data, 8, 24);
-        byte[] payload = Arrays.copyOfRange(data, 24, data.length);
-        if (!Arrays.equals(expectedMd5, MessageDigest.getInstance("MD5").digest(payload))) {
-            return Map.of();
-        }
-        Map<String, byte[]> files = new HashMap<>();
-        int[] offset = {0};
-        while (offset[0] < payload.length) {
-            LegacyFile file = version == 1 ? readLegacyFileV1(payload, offset) : readLegacyFileV2(payload, offset);
-            files.put(file.name().replace('\\', '/'), file.data());
-        }
-        return files;
-    }
-
-    private LegacyFile readLegacyFileV1(byte[] payload, int[] offset) throws Exception {
-        String name = readLegacyString(payload, offset);
-        int size = readLegacyInt(payload, offset);
-        byte[] key = readLegacyBytes(payload, offset, 16);
-        byte[] iv = readLegacyBytes(payload, offset, 16);
-        byte[] encrypted = readLegacyBytes(payload, offset, size);
-        return new LegacyFile(name, inflate(aesDecrypt(new SecretKeySpec(key, "AES"), new IvParameterSpec(iv), encrypted)));
-    }
-
-    private LegacyFile readLegacyFileV2(byte[] payload, int[] offset) throws Exception {
-        String name = new String(Base64.getDecoder().decode(readLegacyBytes(payload, offset, readLegacyInt(payload, offset))), StandardCharsets.UTF_8);
-        int fileSize = readLegacyInt(payload, offset);
-        int keySize = readLegacyInt(payload, offset);
-        byte[] encryptedKey = readLegacyBytes(payload, offset, keySize);
-        byte[] iv = readLegacyBytes(payload, offset, 16);
-        byte[] encrypted = readLegacyBytes(payload, offset, fileSize);
-        byte[] md5 = MessageDigest.getInstance("MD5").digest(encrypted);
-        Random random = new Random(toLong(md5));
-        byte[] keyFromMd5 = new byte[16];
-        random.nextBytes(keyFromMd5);
-        byte[] key = aesDecrypt(new SecretKeySpec(keyFromMd5, "AES"), new IvParameterSpec(iv), encryptedKey);
-        return new LegacyFile(name, inflate(aesDecrypt(new SecretKeySpec(key, "AES"), new IvParameterSpec(iv), encrypted)));
-    }
-
-    private byte[] aesDecrypt(SecretKey key, IvParameterSpec iv, byte[] encrypted) throws GeneralSecurityException {
-        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
-        cipher.init(Cipher.DECRYPT_MODE, key, iv);
-        return cipher.doFinal(encrypted);
-    }
-
-    private byte[] inflate(byte[] input) throws DataFormatException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buffer = new byte[1024];
-        Inflater inflater = new Inflater();
-        inflater.setInput(input);
-        while (!inflater.finished()) {
-            int read = inflater.inflate(buffer);
-            if (read == 0 && inflater.needsInput()) {
-                break;
-            }
-            out.write(buffer, 0, read);
-        }
-        inflater.end();
-        return out.toByteArray();
-    }
-
-    private String readLegacyString(byte[] payload, int[] offset) {
-        return new String(readLegacyBytes(payload, offset, readLegacyInt(payload, offset)), StandardCharsets.UTF_8);
-    }
-
-    private byte[] readLegacyBytes(byte[] payload, int[] offset, int length) {
-        byte[] bytes = Arrays.copyOfRange(payload, offset[0], offset[0] + length);
-        offset[0] += length;
-        return bytes;
-    }
-
-    private int readLegacyInt(byte[] payload, int[] offset) {
-        int value = readBigEndianInt(payload, offset[0]);
-        offset[0] += 4;
-        return value;
-    }
-
-    private int readBigEndianInt(byte[] data, int offset) {
-        return ((data[offset] & 0xFF) << 24) | ((data[offset + 1] & 0xFF) << 16) | ((data[offset + 2] & 0xFF) << 8) | (data[offset + 3] & 0xFF);
-    }
-
-    private long toLong(byte[] bytes) {
-        long value = 0L;
-        for (byte b : bytes) {
-            value = (value << 8) + (b & 0xFFL);
-        }
-        return value;
-    }
-
-    private record LegacyFile(String name, byte[] data) {
     }
 
     // ---- manifest (kept for compatibility with older bridge jars; only current sources are listed) ----
@@ -949,61 +832,55 @@ final class ModelIndex {
 
     private void reloadModelPacks() {
         List<PackEntry> loaded = new ArrayList<>();
-        loadPackEntries(ysmRoot.resolve("built"), loaded);
-        loadPackEntries(ysmRoot.resolve("custom"), loaded);
-        loadPackEntries(ysmRoot.resolve("auth"), loaded);
+        loadPackEntries(ysmRoot.resolve("built"), false, loaded);
+        loadPackEntries(ysmRoot.resolve("custom"), false, loaded);
+        loadPackEntries(ysmRoot.resolve("auth"), true, loaded);
         modelPacks = List.copyOf(loaded);
         logger.info("[OpenYSM] Loaded " + modelPacks.size() + " model pack(s) (folder icons/translations)");
     }
 
     /** Scan a model root for per-folder ysm-pack.png / ysm-pack.json (folder cover + translations). */
-    private void loadPackEntries(Path baseDir, List<PackEntry> loadedPacks) {
-        if (!Files.isDirectory(baseDir)) {
-            return;
-        }
-        try (Stream<Path> stream = Files.walk(baseDir)) {
-            stream.filter(Files::isDirectory).filter(path -> !path.equals(baseDir)).forEach(path -> {
-                Path icon = path.resolve("ysm-pack.png");
-                Path json = path.resolve("ysm-pack.json");
-                if (!Files.isRegularFile(icon) && !Files.isRegularFile(json)) {
-                    return;
-                }
-                String packPath = baseDir.relativize(path).toString().replace('\\', '/') + "/";
-                byte[] iconData = null;
-                int width = 0;
-                int height = 0;
-                String name = "";
-                String description = "";
-                Map<String, Map<String, String>> lang = new HashMap<>();
-                try {
-                    if (Files.isRegularFile(json)) {
-                        JsonObject root = JsonParser.parseString(Files.readString(json, StandardCharsets.UTF_8)).getAsJsonObject();
-                        if (root.has("name")) name = root.get("name").getAsString();
-                        if (root.has("description")) description = root.get("description").getAsString();
-                        com.google.gson.JsonElement langEl = root.get("lang");
-                        if (langEl != null && langEl.isJsonObject()) {
-                            for (Map.Entry<String, com.google.gson.JsonElement> le : langEl.getAsJsonObject().entrySet()) {
-                                if (!le.getValue().isJsonObject()) continue;
-                                Map<String, String> translations = new HashMap<>();
-                                for (Map.Entry<String, com.google.gson.JsonElement> t : le.getValue().getAsJsonObject().entrySet()) {
-                                    translations.put(t.getKey(), t.getValue().getAsString());
-                                }
-                                lang.put(le.getKey(), translations);
+    private void loadPackEntries(Path baseDir, boolean auth, List<PackEntry> loadedPacks) {
+        ModelFolder.foldersIn(baseDir).forEach(path -> {
+            Path icon = path.resolve("ysm-pack.png");
+            Path json = path.resolve("ysm-pack.json");
+            if (!Files.isRegularFile(icon) && !Files.isRegularFile(json)) {
+                return;
+            }
+            String packPath = baseDir.relativize(path).toString().replace('\\', '/') + "/";
+            byte[] iconData = null;
+            int width = 0;
+            int height = 0;
+            String name = "";
+            String description = "";
+            Map<String, Map<String, String>> lang = new HashMap<>();
+            try {
+                if (Files.isRegularFile(json)) {
+                    JsonObject root = JsonParser.parseString(Files.readString(json, StandardCharsets.UTF_8)).getAsJsonObject();
+                    if (root.has("name")) name = root.get("name").getAsString();
+                    if (root.has("description")) description = root.get("description").getAsString();
+                    com.google.gson.JsonElement langEl = root.get("lang");
+                    if (langEl != null && langEl.isJsonObject()) {
+                        for (Map.Entry<String, com.google.gson.JsonElement> le : langEl.getAsJsonObject().entrySet()) {
+                            if (!le.getValue().isJsonObject()) continue;
+                            Map<String, String> translations = new HashMap<>();
+                            for (Map.Entry<String, com.google.gson.JsonElement> t : le.getValue().getAsJsonObject().entrySet()) {
+                                translations.put(t.getKey(), t.getValue().getAsString());
                             }
+                            lang.put(le.getKey(), translations);
                         }
                     }
-                    if (Files.isRegularFile(icon)) {
-                        iconData = Files.readAllBytes(icon);
-                        int[] size = pngSize(iconData);
-                        width = size[0];
-                        height = size[1];
-                    }
-                } catch (Exception ignored) {
                 }
-                loadedPacks.add(new PackEntry(packPath, iconData, width, height, name, description, lang));
-            });
-        } catch (IOException ignored) {
-        }
+                if (Files.isRegularFile(icon)) {
+                    iconData = Files.readAllBytes(icon);
+                    int[] size = pngSize(iconData);
+                    width = size[0];
+                    height = size[1];
+                }
+            } catch (Exception ignored) {
+            }
+            loadedPacks.add(new PackEntry(packPath, iconData, width, height, name, description, lang, auth));
+        });
     }
 
     private static int[] pngSize(byte[] data) {

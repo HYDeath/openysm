@@ -14,6 +14,14 @@ public interface ExecutionContext<TEntity> {
     @Nullable
     Object evalAll(@NotNull Iterable<Expression> iterable, boolean z);
 
+    /**
+     * To be asked before anything a script can repeat as often as it likes: takes up to {@code wanted} steps from what the running script may
+     * still do and returns how many there were. Fewer than wanted means the script is being stopped.
+     */
+    default int takeSteps(int wanted) {
+        return Math.max(wanted, 0);
+    }
+
     @Nullable
     default Object evalSafe(@NotNull Expression expression2) {
         try {

@@ -1,6 +1,7 @@
 package com.elfmcys.yesstevemodel.client.animation.condition;
 
 import net.minecraft.tags.ItemTags;
+import net.minecraft.tags.TagKey;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import rip.ysm.compat.touhoulittlemaid.TouhouLittleMaidCompat;
@@ -29,7 +30,7 @@ public class InnerClassify {
         }
         Identifier key = BuiltInRegistries.ITEM.getKey(item);
         String path = key == null ? "" : key.getPath();
-        if (path.endsWith("_sword") || itemStack.is(ItemTagsConstants.SWORDS)) {
+        if (isTool(itemStack, path, "_sword", ItemTags.SWORDS, ItemTagsConstants.SWORDS)) {
             return "sword";
         }
         if (item instanceof MaceItem || itemStack.is(ItemTagsConstants.MACE)) {
@@ -38,16 +39,16 @@ public class InnerClassify {
         if (TouhouLittleMaidCompat.isMaidItem(item)) {
             return "gohei";
         }
-        if (itemStack.is(ItemTagsConstants.AXES)) {
+        if (isTool(itemStack, path, "_axe", ItemTags.AXES, ItemTagsConstants.AXES)) {
             return "axe";
         }
-        if (path.endsWith("_pickaxe") || itemStack.is(ItemTagsConstants.PICKAXES)) {
+        if (isTool(itemStack, path, "_pickaxe", ItemTags.PICKAXES, ItemTagsConstants.PICKAXES)) {
             return "pickaxe";
         }
-        if (itemStack.is(ItemTagsConstants.SHOVELS)) {
+        if (isTool(itemStack, path, "_shovel", ItemTags.SHOVELS, ItemTagsConstants.SHOVELS)) {
             return "shovel";
         }
-        if (itemStack.is(ItemTagsConstants.HOES)) {
+        if (isTool(itemStack, path, "_hoe", ItemTags.HOES, ItemTagsConstants.HOES)) {
             return "hoe";
         }
         if ((item instanceof ShieldItem) || itemStack.is(ItemTagsConstants.SHIELDS)) {
@@ -65,12 +66,17 @@ public class InnerClassify {
         if ((item instanceof TridentItem) || itemStack.is(ItemTagsConstants.TRIDENTS)) {
             return "spear";
         }
-        if (itemStack.is(ItemTagsConstants.PIKE)) {
+        if (isTool(itemStack, path, "_spear", ItemTags.SPEARS, ItemTagsConstants.PIKE)) {
             return "lance";
         }
         if ((item instanceof ThrowablePotionItem) || itemStack.is(ItemTagsConstants.THROWABLE_POTION)) {
             return "throwable_potion";
         }
         return "";
+    }
+
+    /** Our own tags come with the mod on the server; a server that has only the plugin sends none of them, but always those of the game. */
+    static boolean isTool(ItemStack itemStack, String path, String ending, TagKey<Item> ofTheGame, TagKey<Item> ofTheMod) {
+        return path.endsWith(ending) || itemStack.is(ofTheGame) || itemStack.is(ofTheMod);
     }
 }

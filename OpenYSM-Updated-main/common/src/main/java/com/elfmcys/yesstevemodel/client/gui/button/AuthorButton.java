@@ -147,13 +147,14 @@ public class AuthorButton extends Button {
         if (i < 0 || i >= this.authorInfo.getContact().size() || (link = this.authorInfo.getContact().getValueAt(i)) == null) {
             return;
         }
-        if (link.startsWith("http://") || link.startsWith("https://")) {
+        java.net.URI uri = com.elfmcys.yesstevemodel.util.WebLink.parse(link);
+        if (uri != null) {
             rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ConfirmLinkScreen(confirmed -> {
                 if (confirmed) {
-                    rip.ysm.compat.mc.McClient.openUri(java.net.URI.create(link));
+                    rip.ysm.compat.mc.McClient.openUri(uri);
                 }
                 rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), this.parentScreen);
-            }, Component.literal(link), java.net.URI.create(link), true));
+            }, Component.literal(link), uri, true));
             return;
         }
         Minecraft.getInstance().keyboardHandler.setClipboard(link);

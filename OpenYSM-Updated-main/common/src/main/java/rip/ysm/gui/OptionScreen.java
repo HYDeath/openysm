@@ -9,7 +9,6 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.util.Mth;
 import org.jetbrains.annotations.Nullable;
-import rip.ysm.gpu.BlurStack;
 import rip.ysm.compat.mc.McClient;
 import rip.ysm.diag.UiTrace;
 import rip.ysm.gui.components.buttons.FooterButton;
@@ -360,61 +359,13 @@ public abstract class OptionScreen extends Screen {
     protected void renderExtras(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
     }
 
-    protected void collectBlurRegions(List<int[]> out) {
-        out.add(new int[]{panelLeft, panelTop, panelRight - panelLeft, 18});
-        int tabScroll = Math.round(tabScrollDisplay);
-        for (TabButton tb : tabButtons) {
-            if (compactTabs) {
-                int x = tb.getX() - tabScroll;
-                int xRight = x + tb.getWidth();
-                int left = Math.max(x, tabAreaLeft);
-                int right = Math.min(xRight, tabAreaRight);
-                if (right > left) out.add(new int[]{left, tb.getY(), right - left, tb.getHeight()});
-            } else {
-                int y = tb.getY() - tabScroll;
-                int yBot = y + tb.getHeight();
-                int top = Math.max(y, tabAreaTop);
-                int bot = Math.min(yBot, tabAreaBottom);
-                if (bot > top) out.add(new int[]{tb.getX(), top, tb.getWidth(), bot - top});
-            }
-        }
-        int rowScroll = Math.round(rowScrollDisplay);
-        for (OptionRow<?> row : activeRows) {
-            int y = row.getY() - rowScroll;
-            int yBot = y + row.getHeight();
-            int top = Math.max(y, rowAreaTop);
-            int bot = Math.min(yBot, rowAreaBottom);
-            if (bot > top) out.add(new int[]{row.getX(), top, row.getWidth(), bot - top});
-        }
-        addFooterRect(out, applyBtn);
-        addFooterRect(out, undoBtn);
-        addFooterRect(out, saveBtn);
-        addFooterRect(out, cancelBtn);
-        if (hoveredRow != null) {
-            int descY = panelBottom - 32;
-            out.add(new int[]{panelLeft, descY, panelRight - panelLeft, 28});
-        }
-    }
-
-    private void addFooterRect(List<int[]> out, FooterButton btn) {
-        if (btn == null || !btn.visible) return;
-        out.add(new int[]{btn.getX(), btn.getY(), btn.getWidth(), btn.getHeight()});
+    /** Only the option "BlurGui" decides here. The game itself would blur the world behind every page, and switching the option off changed nothing. */
+    @Override
+    protected void extractBlurredBackground(GuiGraphicsExtractor g) {
     }
 
     private void renderPanelBackdrop(GuiGraphicsExtractor g) {
-        if (GeneralConfig.BLUR_GUI == null || !GeneralConfig.BLUR_GUI.get()) return;
-        if (!McClient.isOpenGlBackend()) {
-            // Vulkan：用原版整屏背景模糊，不需要逐个面板区域
-            McClient.blurBackdrop(g);
-            return;
-        }
-        List<int[]> regions = new ArrayList<>();
-        collectBlurRegions(regions);
-        for (int[] r : regions) {
-            if (r[2] <= 0 || r[3] <= 0) continue;
-            BlurStack.pushBlur(r[0], r[1], r[2], r[3], 0.0f, 24.0f);
-        }
-        BlurStack.flush(g);
+        if (GeneralConfig.BLUR_GUI != null && GeneralConfig.BLUR_GUI.get()) McClient.blurBackdrop(g);
     }
 
     private void renderRowScrollbar(GuiGraphicsExtractor g) {

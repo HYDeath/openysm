@@ -20,11 +20,29 @@ public class Int2FloatOpenHashMapStruct implements Struct {
 
     @Override
     public void putProperty(int name, Object value) {
-        this.properties.put(name, ValueConversions.asFloat(value));
+        putLimited(this.properties, name, ValueConversions.asFloat(value));
     }
 
     public void merge(Int2FloatMap int2FloatMap) {
-        this.properties.putAll(int2FloatMap);
+        putAllLimited(this.properties, int2FloatMap);
+    }
+
+    /** Adds settings that came in a packet, up to {@link #MAX_FIELDS} different ones. */
+    public static void putAllLimited(Int2FloatOpenHashMap target, Int2FloatMap added) {
+        for (Int2FloatMap.Entry entry : added.int2FloatEntrySet()) {
+            putLimited(target, entry.getIntKey(), entry.getFloatValue());
+        }
+    }
+
+    private static void putLimited(Int2FloatOpenHashMap target, int name, float value) {
+        if (target.size() < MAX_FIELDS || target.containsKey(name)) {
+            target.put(name, value);
+        }
+    }
+
+    @Override
+    public int size() {
+        return this.properties.size();
     }
 
     @Override

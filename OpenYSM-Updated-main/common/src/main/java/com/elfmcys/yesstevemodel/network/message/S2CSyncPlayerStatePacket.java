@@ -3,9 +3,9 @@ package com.elfmcys.yesstevemodel.network.message;
 import com.elfmcys.yesstevemodel.capability.PlayerCapability;
 import com.elfmcys.yesstevemodel.event.EntityJoinCallbackEvent;
 import com.elfmcys.yesstevemodel.geckolib3.core.molang.util.StringPool;
-import it.unimi.dsi.fastutil.ints.Int2FloatArrayMap;
+import com.elfmcys.yesstevemodel.molang.runtime.Struct;
+import com.elfmcys.yesstevemodel.network.RemoteNames;
 import it.unimi.dsi.fastutil.ints.Int2FloatMap;
-import it.unimi.dsi.fastutil.ints.Int2FloatMaps;
 import it.unimi.dsi.fastutil.ints.Int2FloatOpenHashMap;
 import it.unimi.dsi.fastutil.objects.*;
 import net.fabricmc.api.EnvType;
@@ -278,25 +278,15 @@ public class S2CSyncPlayerStatePacket {
         if ((flags & 4096) != 0) {
             message.molangHashId = buffer.readInt();
             int varCount = buffer.readVarInt();
-            if (message.isFullSync()) {
-                Int2FloatOpenHashMap roamingVars = new Int2FloatOpenHashMap(varCount);
-                message.molangVarData = roamingVars;
-                for (int i = 0; i < varCount; i++) {
-                    roamingVars.put(StringPool.computeIfAbsent(buffer.readUtf()), buffer.readFloat());
+            Int2FloatOpenHashMap received = new Int2FloatOpenHashMap();
+            for (int i = 0; i < varCount; i++) {
+                int name = RemoteNames.id(message.entityId, buffer.readUtf());
+                float value = buffer.readFloat();
+                if (name != StringPool.NONE && received.size() < Struct.MAX_FIELDS) {
+                    received.put(name, value);
                 }
-            } else if (varCount == 0) {
-                message.molangVarData = Int2FloatMaps.EMPTY_MAP;
-            } else if (varCount == 1) {
-                message.molangVarData = Int2FloatMaps.singleton(StringPool.computeIfAbsent(buffer.readUtf()), buffer.readFloat());
-            } else {
-                int[] keys = new int[varCount];
-                float[] values = new float[varCount];
-                for (int i = 0; i < varCount; i++) {
-                    keys[i] = StringPool.computeIfAbsent(buffer.readUtf());
-                    values[i] = buffer.readFloat();
-                }
-                message.molangVarData = new Int2FloatArrayMap(keys, values);
             }
+            message.molangVarData = received;
         }
         return message;
     }

@@ -51,9 +51,13 @@ public class MolangParser {
 
     public IValue parseExpressionUnsafe(String molangExpression, boolean isScript) throws ParseException {
         molangExpression = unescapeHtmlEntities(molangExpression);
-        MolangValue value = new MolangValue(this.engine.parse(isScript ? stripComments(molangExpression) : molangExpression), isScript);
-        this.primaryBinding.dispose();
-        return value;
+        try {
+            return new MolangValue(this.engine.parse(isScript ? stripComments(molangExpression) : molangExpression), isScript);
+        } catch (StackOverflowError e) {
+            throw new ParseException("Expression is nested too deeply", null);
+        } finally {
+            this.primaryBinding.dispose();
+        }
     }
 
     // Some model authors (or upstream tooling) store comparison operators as HTML entities such as

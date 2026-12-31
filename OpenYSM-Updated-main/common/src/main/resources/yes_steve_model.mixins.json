@@ -8,6 +8,7 @@
     "defaultRequire": 1
   },
   "client": [
+    "client.ClientPacketListenerMixin",
     "client.EntityRenderDispatcherAccessor",
     "client.EntityRenderDispatcherMixin",
     "client.EntityRenderStateMixin",

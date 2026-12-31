@@ -3,12 +3,13 @@ package com.elfmcys.yesstevemodel.client.gui;
 import com.elfmcys.yesstevemodel.client.renderer.ModelPreviewRenderer;
 import rip.ysm.compat.mc.McClient;
 import com.elfmcys.yesstevemodel.config.ExtraPlayerRenderConfig;
+import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.Checkbox;
 import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.input.CharacterEvent;
+import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
@@ -17,7 +18,6 @@ import net.minecraft.util.FormattedCharSequence;
 
 public class ExtraPlayerRenderScreen extends Screen {
 
-    private static final char RESET_KEY = 'r';
 
     private int mouseStartX;
 
@@ -30,14 +30,15 @@ public class ExtraPlayerRenderScreen extends Screen {
     private int savedScreenHeight;
     private boolean adaptedToScreen;
     private int offsetX;
-    private int offsetY;
+    /** The mouse button that turns the figure; there is only one on Android. */
+    private int turnButton;
 
     public ExtraPlayerRenderScreen() {
         super(Component.literal("YSM Extra Player Render Config GUI"));
         this.isDragging = false;
         this.isRightDragging = false;
         this.offsetX = 5;
-        this.offsetY = 1;
+        this.turnButton = InputConstants.MOUSE_BUTTON_RIGHT;
         this.mouseStartX = ExtraPlayerRenderConfig.PLAYER_POS_X.get().intValue();
         this.mouseStartY = ExtraPlayerRenderConfig.PLAYER_POS_Y.get().intValue();
         this.rotationX = ExtraPlayerRenderConfig.PLAYER_SCALE.get().floatValue();
@@ -47,7 +48,7 @@ public class ExtraPlayerRenderScreen extends Screen {
         this.adaptedToScreen = false;
         if (PauseScreenButtonBuilder.isServerConnected()) {
             this.offsetX = 16;
-            this.offsetY = 0;
+            this.turnButton = InputConstants.MOUSE_BUTTON_LEFT;
         }
     }
 
@@ -149,19 +150,21 @@ public class ExtraPlayerRenderScreen extends Screen {
             clampTransformToScreen();
             return true;
         }
-        if (event.button() == this.offsetY) {
+        if (event.button() == this.turnButton) {
             this.rotationY += (float) (dragX * 2.0d);
             return true;
         }
         return false;
     }
 
-    public boolean charTyped(CharacterEvent event) {
-        int codePoint = event.codepoint();
-        if (Character.toLowerCase(codePoint) == RESET_KEY && Minecraft.getInstance().hasAltDown()) {
+    /** Alt+R. With Alt held no "r" is ever typed (nothing on Windows, another sign on a Mac), so it has to be the key itself. */
+    @Override
+    public boolean keyPressed(KeyEvent event) {
+        if (event.key() == InputConstants.KEY_R && event.hasAltDown()) {
             resetTransform();
+            return true;
         }
-        return super.charTyped(event);
+        return super.keyPressed(event);
     }
 
     private void resetTransform() {

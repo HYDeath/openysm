@@ -5,6 +5,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.toasts.ToastManager;
 import net.minecraft.client.gui.screens.Overlay;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.renderer.GameRenderer;
@@ -44,7 +45,7 @@ public final class McClient {
     }
 
     /**
-     * 非 OpenGL 后端上的"毛玻璃"：BlurShader 是裸 GL，用不了，改用原版的整屏背景模糊。
+     * 页面背后的"毛玻璃"：两种渲染后端都用原版的整屏背景模糊（页面是先收集、后绘制的，这时直接用 GL 画会被盖掉）。
      * 原版一帧只允许模糊一次（第二次会抛 IllegalStateException），而 {@code Screen.extractBackground}
      * 本身就可能已经糊过了，所以抛了就当"已经模糊"。玩家把原版"菜单背景模糊"调成 0 时不糊。
      */
@@ -80,6 +81,10 @@ public final class McClient {
 
     public static Overlay overlay(Minecraft minecraft) {
         return minecraft.getOverlay();
+    }
+
+    public static ToastManager toasts(Minecraft minecraft) {
+        return minecraft.getToastManager();
     }
 
     public static void setScreen(Minecraft minecraft, Screen screen) {

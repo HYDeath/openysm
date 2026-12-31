@@ -68,6 +68,8 @@ public class YesSteveModel {
         ConfigRegistration.register(MOD_ID, YsmModConfig.Type.SERVER, ServerConfig.buildSpec());
         if (!PlatformAPI.isServer()) {
             ModSoundEvents.register();
+        } else {
+            ServerConfig.writeFileOfServer();
         }
     }
 

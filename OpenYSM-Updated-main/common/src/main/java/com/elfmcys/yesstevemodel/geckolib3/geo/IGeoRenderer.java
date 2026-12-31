@@ -39,14 +39,14 @@ public interface IGeoRenderer<T extends AnimatableEntity<?>> {
         // 贴图被标成"半透明"的模型：同一张贴图的镂空渲染类型交给 GPU 路径画不透明的面（i 是贴图序号，用来找出哪些面真的半透明）。
         // 贴图被外部覆盖时（textureOverride）半透明位是按模型自己的贴图扫出来的，对不上，保持整模型走 CPU。
         RenderType opaqueType = textureOverride == null && renderType != null && renderType == GeoRenderTypes.translucent(tex) ? GeoRenderTypes.cutout(tex) : null;
-        if (vertexConsumer == null && bufferSource != null && bufferSource.tryDeferSkin(poseStack.last(), model.getGeoModel(), model.getMatrixData(), model.getAbsPivotData(), 0, i2, i3, f2, f3, f4, f5, renderType, opaqueType, i)) {
+        if (vertexConsumer == null && bufferSource != null && bufferSource.tryDeferSkin(poseStack.last(), model.getGeoModel(), model.getMatrixData(), model.getAbsPivotData(), model.getPoseCache(), 0, i2, i3, f2, f3, f4, f5, renderType, opaqueType, i)) {
             setCurrentModelRenderCycle(EModelRenderCycle.REPEATED);
             return;
         }
         if (vertexConsumer == null) {
             vertexConsumer = bufferSource.getBuffer(renderType);
         }
-        NativeModelRenderer.renderMesh(vertexConsumer, poseStack.last(), model.getGeoModel(), model.getMatrixData(), model.getAbsPivotData(), i, 0, i2, i3, f2, f3, f4, f5, tex);
+        NativeModelRenderer.renderMesh(vertexConsumer, poseStack.last(), model.getGeoModel(), model.getMatrixData(), model.getAbsPivotData(), model.getPoseCache(), i, 0, i2, i3, f2, f3, f4, f5, tex);
         setCurrentModelRenderCycle(EModelRenderCycle.REPEATED);
     }
 

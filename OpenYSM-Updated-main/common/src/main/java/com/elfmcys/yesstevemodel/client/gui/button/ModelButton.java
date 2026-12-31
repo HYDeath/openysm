@@ -5,6 +5,7 @@ import com.elfmcys.yesstevemodel.capability.PlayerCapability;
 import com.elfmcys.yesstevemodel.capability.StarModelsCapability;
 import com.elfmcys.yesstevemodel.client.renderer.CustomPlayerRenderer;
 import com.elfmcys.yesstevemodel.resource.models.Metadata;
+import com.elfmcys.yesstevemodel.client.ClientModelManager;
 import com.elfmcys.yesstevemodel.client.animation.AnimationTracker;
 import com.elfmcys.yesstevemodel.client.entity.PlayerPreviewEntity;
 import com.elfmcys.yesstevemodel.client.model.ModelAssembly;
@@ -16,7 +17,6 @@ import com.elfmcys.yesstevemodel.config.GeneralConfig;
 import com.elfmcys.yesstevemodel.geckolib3.core.builder.Animation;
 import com.elfmcys.yesstevemodel.client.upload.IResourceLocatable;
 import com.elfmcys.yesstevemodel.network.NetworkHandler;
-import com.elfmcys.yesstevemodel.network.message.C2SRequestSwitchModelPacket;
 import com.elfmcys.yesstevemodel.util.FileTypeUtil;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -32,11 +32,13 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.entity.state.AvatarRenderState;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.network.chat.Style;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.FormattedCharSequence;
 import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -146,7 +148,7 @@ public class ModelButton extends Button {
     public void onPress(InputWithModifiers input) {
         if (selectionCallback != null) {
             if (!isStarred && modelIdHolder.getModelAssembly() != null) {
-                String texture = modelIdHolder.getCurrentTextureName();
+                String texture = modelIdHolder.getWantedTextureName();
                 selectionCallback.accept(modelIdHolder.getModelId() + "|" + (texture == null ? "" : texture));
             }
             return;
@@ -179,19 +181,20 @@ public class ModelButton extends Button {
         if (NetworkHandler.isClientConnected()) {
             if (cap.hasMolangVars(assembly.getModelData().getHashId())) {
                 cap.initModelWithTexture(this.modelIdHolder.getModelId(), textureName);
-                NetworkHandler.sendToServer(new C2SRequestSwitchModelPacket(cap.getModelId(), cap.getCurrentTextureName()));
+                ClientModelManager.sendPick(cap.getModelId(), textureName);
                 return;
             }
-            NetworkHandler.sendToServer(new C2SRequestSwitchModelPacket(this.modelIdHolder.getModelId(), textureName));
+            ClientModelManager.sendPick(this.modelIdHolder.getModelId(), textureName);
             return;
         }
         cap.initModelWithTexture(this.modelIdHolder.getModelId(), textureName);
+        ClientModelManager.sendPick(cap.getModelId(), textureName); // nothing is sent yet, but perhaps later
     }
 
     @Nullable
     private String safeTextureName() {
         try {
-            String textureName = this.modelIdHolder.getCurrentTextureName();
+            String textureName = this.modelIdHolder.getWantedTextureName();
             return StringUtils.isBlank(textureName) ? null : textureName;
         } catch (RuntimeException failure) {
             YesSteveModel.LOGGER.warn("[YSM] model texture lookup failed: {}", this.modelIdHolder.getModelId(), failure);
@@ -273,6 +276,20 @@ public class ModelButton extends Button {
 
     }
 
+    /** The game breaks no lines of a hint; what a model says about itself can be wider than the page. */
+    private static void showHint(GuiGraphicsExtractor guiGraphics, List<Component> hint, int mouseX, int mouseY) {
+        Font font = Minecraft.getInstance().font;
+        int width = guiGraphics.guiWidth() - 24;
+        List<FormattedCharSequence> lines = new ArrayList<>();
+        hint.forEach(line -> lines.addAll(font.split(line, width)));
+        int most = Math.max(1, (guiGraphics.guiHeight() - 12) / 10);
+        if (lines.size() > most) {
+            lines.subList(most - 1, lines.size()).clear();
+            lines.add(FormattedCharSequence.forward("…", Style.EMPTY));
+        }
+        guiGraphics.setTooltipForNextFrame(font, lines, mouseX, mouseY);
+    }
+
     public void renderTooltip(GuiGraphicsExtractor guiGraphics, Screen screen, int mouseX, int mouseY) {
         if (isHovered()) {
             String selected = Minecraft.getInstance().getLanguageManager().getSelected();
@@ -281,16 +298,16 @@ public class ModelButton extends Button {
                 this.detailedTooltipLines = null;
                 this.tooltipLines = null;
             }
-            if (rip.ysm.compat.mc.McClient.isKeyDown(225) || rip.ysm.compat.mc.McClient.isKeyDown(229)) {
+            if (rip.ysm.compat.mc.McClient.isKeyDown(InputConstants.KEY_LSHIFT) || rip.ysm.compat.mc.McClient.isKeyDown(InputConstants.KEY_RSHIFT)) {
                 if (this.detailedTooltipLines == null) {
                     this.detailedTooltipLines = ModelMetadataPresenter.buildModelTooltip(this.renderContext, selected, this.modelIdHolder.getModelId(), true);
                 }
-                guiGraphics.setComponentTooltipForNextFrame(Minecraft.getInstance().font, this.detailedTooltipLines, mouseX, mouseY);
+                showHint(guiGraphics, this.detailedTooltipLines, mouseX, mouseY);
             } else {
                 if (this.tooltipLines == null) {
                     this.tooltipLines = ModelMetadataPresenter.buildModelTooltip(this.renderContext, selected, this.modelIdHolder.getModelId(), false);
                 }
-                guiGraphics.setComponentTooltipForNextFrame(Minecraft.getInstance().font, this.tooltipLines, mouseX, mouseY);
+                showHint(guiGraphics, this.tooltipLines, mouseX, mouseY);
             }
         }
     }

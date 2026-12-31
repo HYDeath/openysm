@@ -27,18 +27,26 @@ public class OggOpusAudioStream implements IAudioStreamSupport {
 
     private final NativeAudioDecoder decoder = ObjectPool.acquire();
 
-    private final ByteBuf outputBuffer = PooledByteBufAllocator.DEFAULT.buffer(((int) AUDIO_FORMAT.getSampleRate()) * 2);
+    /** Taken with the first read: a stream that never plays holds none. */
+    @Nullable
+    private ByteBuf outputBuffer;
 
     public OggOpusAudioStream(ByteBuffer byteBuffer, @Nullable AudioCacheBuilder cacheBuilder2) throws UnsupportedAudioFileException {
         this.cacheBuilder = cacheBuilder2;
-        this.outputBuffer.retain();
-        this.decoder.openStream(byteBuffer);
+        if (!this.decoder.openStream(byteBuffer)) {
+            this.closed = true;
+            ObjectPool.release(this.decoder);
+            throw new UnsupportedAudioFileException("No Opus sound");
+        }
     }
 
     @NotNull
-    public ByteBuffer read(int i) throws IOException {
+    public synchronized ByteBuffer read(int i) throws IOException {
         if (i == 0 || this.endOfStream || this.closed) {
             return EMPTY_BUFFER;
+        }
+        if (this.outputBuffer == null) {
+            this.outputBuffer = PooledByteBufAllocator.DEFAULT.directBuffer(Math.max(i, ((int) AUDIO_FORMAT.getSampleRate()) * 2));
         }
         if (this.outputBuffer.capacity() < i) {
             this.outputBuffer.capacity(i);
@@ -47,7 +55,7 @@ public class OggOpusAudioStream implements IAudioStreamSupport {
         int i2 = this.decoder.decodeFrame(byteBufferNioBuffer.duplicate());
         if (i2 <= 0) {
             if (i2 == 0 && this.cacheBuilder != null) {
-                this.cacheBuilder.flushToCache();
+                this.cacheBuilder.flushToCache(AUDIO_FORMAT);
             }
             if (i2 < 0) {
                 YesSteveModel.LOGGER.error("Decoder error: {}", Integer.valueOf(i2));
@@ -67,11 +75,17 @@ public class OggOpusAudioStream implements IAudioStreamSupport {
         return AUDIO_FORMAT;
     }
 
-    public void close() throws IOException {
+    public synchronized void close() throws IOException {
         if (!this.closed) {
-            this.outputBuffer.release();
-            ObjectPool.release(this.decoder);
             this.closed = true;
+            if (this.outputBuffer != null) {
+                this.outputBuffer.release();
+                this.outputBuffer = null;
+            }
+            if (this.cacheBuilder != null) {
+                this.cacheBuilder.discard();
+            }
+            ObjectPool.release(this.decoder);
         }
     }
 

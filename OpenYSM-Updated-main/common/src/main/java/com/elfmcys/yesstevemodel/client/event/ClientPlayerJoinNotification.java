@@ -5,6 +5,7 @@ import com.elfmcys.yesstevemodel.capability.PlayerCapability;
 import com.elfmcys.yesstevemodel.capability.ProjectileCapability;
 import com.elfmcys.yesstevemodel.capability.VehicleCapability;
 import com.elfmcys.yesstevemodel.client.ClientModelManager;
+import com.elfmcys.yesstevemodel.client.FavouriteModels;
 import com.elfmcys.yesstevemodel.network.NetworkHandler;
 import dev.architectury.event.events.client.ClientPlayerEvent;
 import net.minecraft.client.Minecraft;
@@ -25,6 +26,9 @@ public final class ClientPlayerJoinNotification {
     }
 
     private static void onPlayerJoin(LocalPlayer player) {
+        if (YesSteveModel.isAvailable()) {
+            FavouriteModels.giveTo(player);
+        }
         if (notified) {
             return;
         }

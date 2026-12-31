@@ -4,10 +4,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.GsonBuilder;
-import com.elfmcys.yesstevemodel.resource.YSMBinaryDeserializer;
-import com.elfmcys.yesstevemodel.resource.YSMBinarySerializer;
-import com.elfmcys.yesstevemodel.resource.YSMFolderDeserializer;
-import com.elfmcys.yesstevemodel.resource.pojo.RawYsmModel;
+import io.papermc.paper.event.player.PlayerTrackEntityEvent;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
@@ -17,9 +15,10 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
-import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
+import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
@@ -29,45 +28,42 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.plugin.messaging.PluginMessageListener;
 import org.bukkit.projectiles.ProjectileSource;
 
-import javax.crypto.Cipher;
-import javax.crypto.SecretKey;
-import javax.crypto.spec.IvParameterSpec;
-import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.GeneralSecurityException;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
-import java.util.stream.Stream;
-import java.util.zip.DataFormatException;
-import java.util.zip.Inflater;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 
-import rip.ysm.security.YSMByteBuf;
+import rip.ysm.library.AuthNodes;
+import rip.ysm.library.CacheFolder;
+import rip.ysm.library.ContentSums;
+import rip.ysm.library.DamagedFile;
+import rip.ysm.library.ModelFolder;
+import rip.ysm.library.NumberSetting;
+import rip.ysm.library.ServerKey;
 import rip.ysm.security.YsmCrypt;
 
 public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements PluginMessageListener, Listener {
@@ -94,22 +90,57 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
     private static final int C2S_MODEL_SYNC_ACK = 77;
     /** Unacknowledged model data allowed in flight per ack-capable player, so a slow link never queues keep-alives for long. */
     private static final int SYNC_ACK_WINDOW_BYTES = 128 * 1024;
-    /** An ack-capable client that confirms nothing for this long gets the rest unpaced, as before. */
+    /** An ack-capable client that confirms nothing for this long is sent as much as its connection takes, like one that never confirms. */
     private static final long SYNC_ACK_STALL_MILLIS = 20_000L;
     private static final int S2C_VERSION_CHECK = 51;
     private static final int C2S_VERSION_CHECK = 52;
     private static final long JOIN_MODEL_SYNC_DELAY_TICKS = 40L;
     private static final long RELOAD_MODEL_SYNC_DELAY_TICKS = 80L;
-    private static final long MANUAL_MODEL_RESYNC_COOLDOWN_MILLIS = 30_000L;
+    /** After so many the sync is over until the client asks for a new one: an answer to an older hello is one or two of them. */
+    private static final int MAX_UNREADABLE_PACKETS = 8;
+    private static final long MODEL_REPEAT_TICKS = 1200L;
+    /** The server is not told when a client is done with loading a model, after which the numbers are gone there. */
+    private static final long NUMBERS_REPEAT_TICKS = 200L;
+    /** Clients that ask again by themselves for a file that turned out wrong do so every 35 s. */
+    private static final long MANUAL_MODEL_RESYNC_COOLDOWN_MILLIS = 10_000L;
     private static final long MODEL_SYNC_REQUEST_DEBOUNCE_MILLIS = 10_000L;
-    private static final long MODEL_SYNC_BYTES_PER_SECOND = 200L * 1024L * 1024L;
+    private static final double MODEL_SYNC_BYTES_PER_SECOND = 200.0d * 1024.0d * 1024.0d;
+    /** For one player when their connection cannot be looked at. It must not be more than a usual line takes. */
+    private static final double BLIND_BYTES_PER_SECOND = 4.0d * 1024.0d * 1024.0d;
+    /** Pieces of 30 KB that one player gets per tick at most. */
+    private static final int MODEL_PIECES_PER_TURN = 16;
 
-    private final Map<UUID, byte[]> lastModelSync = new ConcurrentHashMap<>();
+    /** Where the models are; tests put it elsewhere. */
+    static Path ysmRoot = Path.of("config", "yes_steve_model");
+
     private final Map<UUID, ModelState> playerModels = new ConcurrentHashMap<>();
     private final Map<UUID, PersistedPlayerState> persistedStates = new ConcurrentHashMap<>();
+    private final Object stateFileLock = new Object();
+    private final AtomicBoolean statesChanged = new AtomicBoolean();
+    private long lastSaveFailureLog;
+    private final Map<UUID, ClientBudget> budgets = new ConcurrentHashMap<>();
+    private final Map<UUID, Told> toldNumbers = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> lastRefusedWarning = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastSwingTick = new ConcurrentHashMap<>();
     private final Map<UUID, Long> restoreUntil = new ConcurrentHashMap<>();
+    private final Map<UUID, ModelSwitchPacer> modelSwitches = new ConcurrentHashMap<>();
+    /** The repeats of a player's model that are still to come; there is only ever one set of them. */
+    private final Map<UUID, List<ScheduledTask>> modelReplays = new ConcurrentHashMap<>();
+    /** The texture names over the length limit that models on this server really have; those can still be picked. */
+    private volatile Map<String, Set<String>> longTextureNames = Map.of();
+    private static final long[] MODEL_REPLAY_TICKS = {20L, 60L, 140L};
+    /**
+     * When stored settings follow the player's model. A client forgets the settings of a model when it loads that model, and does not
+     * tell when it is done. The first time is right for a model that is in memory already, the second for one that has to be read from
+     * disk; a client that just joined reads many models one after another, so it gets them a third time.
+     */
+    private static final long[] SETTINGS_TICKS = {1L, 60L};
+    private static final long[] SETTINGS_TICKS_AFTER_SYNC = {1L, 60L, 240L};
+    /** The newest {@link #scheduleSettings} per viewer and player; an older one stops when a newer one starts. */
+    private final Map<SettingsPair, SettingsRun> settingsRuns = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastManualModelResync = new ConcurrentHashMap<>();
+    /** The resync after which a player was told to wait. */
+    private final Map<UUID, Long> resyncRefusedAfter = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastModelSyncRequest = new ConcurrentHashMap<>();
     private final Map<UUID, Long> ysmClientReadyAt = new ConcurrentHashMap<>();
     private final Map<UUID, Long> ysmClientLastSeenAt = new ConcurrentHashMap<>();
@@ -128,40 +159,67 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
     private static final long RESYNC_SPACING_MILLIS = 10_000L;
     private final Set<UUID> ysmNoResponseWarned = ConcurrentHashMap.newKeySet();
     private final Set<UUID> mutedAnimationFollowers = ConcurrentHashMap.newKeySet();
-    private volatile Map<String, AnimationCatalog> animations = Map.of();
-    private volatile Map<String, ServerModelEntry> serverModelById = Map.of();
+    private volatile Map<String, ModelLibrary.AnimationCatalog> animations = Map.of();
     private volatile List<ServerModelEntry> serverModels = List.of();
+    private volatile Listed listed = new Listed(Map.of(), ModelLibrary.Gaps.NONE);
     private volatile List<PackEntry> modelPacks = List.of();
+    private final ModelSimilarityIndex similarityIndex = new ModelSimilarityIndex();
+    private record MovedModel(String oldId, String newId) { }
+    /** The model files that have moved, in this order, each until the reload after it is through. */
+    private final List<MovedModel> movedModels = new ArrayList<>();
     private final ExecutorService modelReloadExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "OpenYSM-Folia-Model-Reload");
         thread.setDaemon(true);
         return thread;
     });
-    private final ExecutorService modelSyncExecutor = Executors.newSingleThreadExecutor(r -> {
+    private final ExecutorService modelSyncExecutor = Executors.newFixedThreadPool(3, r -> {
         Thread thread = new Thread(r, "OpenYSM-Folia-Model-Sync");
         thread.setDaemon(true);
         return thread;
     });
+    private final ScheduledExecutorService modelSyncTimer = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "OpenYSM-Folia-Model-Sync-Timer");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final ModelLibrary models = new ModelLibrary(ysmRoot, getLogger(), name -> this.transfers.isWanted(name));
+    private final ModelTransfers transfers = new ModelTransfers(modelSyncExecutor, modelSyncTimer,
+            new TokenBucket(MODEL_SYNC_BYTES_PER_SECOND, MODEL_SYNC_BYTES_PER_SECOND), new ModelTransfers.Library() {
+                @Override
+                public Path file(String name) {
+                    return models.cacheFolder().resolve(name);
+                }
+
+                @Override
+                public boolean restore(String name) {
+                    return models.restore(name, serverKey);
+                }
+            }, MODEL_PIECES_PER_TURN, message -> getLogger().warning(message));
+    private final AtomicBoolean blindLineReported = new AtomicBoolean();
+    private final AtomicBoolean sumsLeftOutReported = new AtomicBoolean();
     private final AtomicBoolean modelReloadRunning = new AtomicBoolean(false);
     private final Object queuedReloadLock = new Object();
     private boolean queuedReload;
     private final List<Runnable> afterQueuedReload = new ArrayList<>();
     private final ModelUploadService uploads = new ModelUploadService(this);
-    private final Object modelSyncBandwidthLock = new Object();
-    private long modelSyncWindowStartedAt = System.nanoTime();
-    private long modelSyncBytesInWindow;
-    private byte[] serverKey = new byte[56];
+    private volatile byte[] serverKey = new byte[56];
+    private boolean hasServerKey;
+    /** Permissions that fit several private models, so that each is reported once. */
+    private final Set<String> unclearPermissions = ConcurrentHashMap.newKeySet();
+    private volatile AuthNodes authNodes = new AuthNodes(null, List.of(), List.of(), true, unclearPermissions);
+    private static final String DEFAULT_CHANNEL = "yes_steve_model:2_6_0";
     private String channel;
-    private boolean allowUpload;
-    private boolean relayModelSync;
-    private boolean relayAnimationExpression;
-    private boolean relaySwingArm;
-    private boolean relayPlayerState;
-    private boolean sendVersionOnJoin;
-    private boolean allowLocalModels;
-    private String defaultModelId;
-    private String defaultTextureId;
-    private long playerStateIntervalTicks;
+    private volatile boolean allowUpload;
+    private volatile boolean relayAnimationExpression;
+    private volatile boolean relaySwingArm;
+    private volatile boolean relayPlayerState;
+    private volatile boolean sendVersionOnJoin;
+    private volatile boolean allowLocalModels;
+    private volatile String defaultModelId;
+    private volatile String defaultTextureId;
+    private volatile long playerStateIntervalTicks;
+    private volatile int quietRuns;
+    private ScheduledTask numbersTimer;
     private long modelIndexHash;
 
     @Override
@@ -174,23 +232,60 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         Bukkit.getMessenger().registerIncomingPluginChannel(this, channel, this);
         Bukkit.getMessenger().registerOutgoingPluginChannel(this, channel);
         Bukkit.getPluginManager().registerEvents(this, this);
-        if (relayPlayerState && playerStateIntervalTicks > 0L) {
-            Bukkit.getGlobalRegionScheduler().runAtFixedRate(this, task -> broadcastAllPlayerStates(false), 40L, playerStateIntervalTicks);
-        }
-        Bukkit.getGlobalRegionScheduler().runAtFixedRate(this, task -> broadcastAllModelStates(), 100L, 200L);
-        Bukkit.getGlobalRegionScheduler().runAtFixedRate(this, task -> checkStalledModelSyncs(), 100L, 100L);
+        startTimers();
+        Bukkit.getAsyncScheduler().runAtFixedRate(this, task -> flushPlayerStates(), 2L, 2L, TimeUnit.SECONDS);
         getLogger().info("OpenYSM Folia bridge enabled on channel " + channel);
+    }
+
+    private void startTimers() {
+        startNumbersTimer();
+        forEachPlayerAtFixedRate(this::repeatModel, 100L, MODEL_REPEAT_TICKS);
+    }
+
+    private void startNumbersTimer() {
+        if (numbersTimer != null) {
+            numbersTimer.cancel();
+            numbersTimer = null;
+        }
+        long interval = numbersInterval();
+        if (interval > 0L) {
+            quietRuns = (int) (NUMBERS_REPEAT_TICKS / interval) - 1;
+            numbersTimer = forEachPlayerAtFixedRate(this::tellChangedNumbers, 40L, interval);
+        }
+    }
+
+    /** 0: the numbers are not passed on. */
+    private long numbersInterval() {
+        return relayPlayerState ? playerStateIntervalTicks : 0L;
+    }
+
+    /** Every player on the thread that owns them; only there it is known who sees them. */
+    private ScheduledTask forEachPlayerAtFixedRate(java.util.function.Consumer<Player> action, long delayTicks, long periodTicks) {
+        return Bukkit.getGlobalRegionScheduler().runAtFixedRate(this, task -> {
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                player.getScheduler().run(this, own -> {
+                    if (player.isOnline()) {
+                        action.accept(player);
+                    }
+                }, null);
+            }
+        }, delayTicks, periodTicks);
     }
 
     @Override
     public void onDisable() {
         Bukkit.getMessenger().unregisterIncomingPluginChannel(this);
         Bukkit.getMessenger().unregisterOutgoingPluginChannel(this);
-        savePlayerStates();
+        closing = true;
+        synchronized (movedModels) { // their files have moved already, only the reload has not come to its end
+            movedModels.forEach(move -> renameWornModel(move.oldId(), move.newId()));
+            movedModels.clear();
+        }
+        flushPlayerStates();
         uploads.shutdown();
         modelReloadExecutor.shutdownNow();
+        modelSyncTimer.shutdownNow();
         modelSyncExecutor.shutdownNow();
-        lastModelSync.clear();
         lastManualModelResync.clear();
         lastModelSyncRequest.clear();
         ysmClientReadyAt.clear();
@@ -201,15 +296,30 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         syncSessions.clear();
         mutedAnimationFollowers.clear();
         animations = Map.of();
-        serverModelById = Map.of();
+        listed = new Listed(Map.of(), ModelLibrary.Gaps.NONE);
         serverModels = List.of();
         modelPacks = List.of();
     }
 
+    /** All settings count at once, except the channel: it is registered at the start, and with another one no client would be heard. */
+    private synchronized void reloadSettings(CommandSender sender) {
+        long interval = numbersInterval();
+        reloadConfig();
+        reloadLocalConfig();
+        if (interval != numbersInterval()) {
+            startNumbersTimer();
+        }
+        String wanted = getConfig().getString("channel", DEFAULT_CHANNEL);
+        if (!wanted.equals(channel)) {
+            sender.sendMessage("config.yml 的 channel 改成了 " + wanted + "，要重启服务器才生效；现在仍用 " + channel + "。其他设置已生效。");
+        }
+    }
+
     private void reloadLocalConfig() {
-        channel = getConfig().getString("channel", "yes_steve_model:2_6_0");
+        if (channel == null) {
+            channel = getConfig().getString("channel", DEFAULT_CHANNEL);
+        }
         allowUpload = getConfig().getBoolean("allow-upload", false);
-        relayModelSync = getConfig().getBoolean("relay-model-sync", true);
         relayAnimationExpression = getConfig().getBoolean("relay-animation-expression", true);
         relaySwingArm = getConfig().getBoolean("relay-swing-arm", true);
         relayPlayerState = getConfig().getBoolean("relay-player-state", true);
@@ -217,8 +327,14 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         allowLocalModels = getConfig().getBoolean("allow-local-models", false);
         defaultModelId = getConfig().getString("default-model-id", "misc/1_alex");
         defaultTextureId = getConfig().getString("default-texture-id", "tartaric_acid");
-        playerStateIntervalTicks = Math.max(0L, getConfig().getLong("player-state-interval-ticks", 10L));
+        playerStateIntervalTicks = number("player-state-interval-ticks", 10, 0, 72_000);
         uploads.reloadConfig(getConfig());
+    }
+
+    /** A number of config.yml. */
+    int number(String key, int normal, int min, int max) {
+        Object value = getConfig().get(key);
+        return (int) NumberSetting.read(key, value == null ? null : value.toString(), normal, min, max, warning -> getLogger().warning("config.yml: " + warning));
     }
 
     @Override
@@ -254,8 +370,7 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
             sender.sendMessage("用法：/" + label + " <reload|status|review|move>。客户端如遇 openysm 冲突，请用 /ysmbridge status。");
             return true;
         }
-        reloadConfig();
-        reloadLocalConfig();
+        reloadSettings(sender);
         loadPlayerStates();
         if (!startModelReload(sender, true)) {
             sender.sendMessage("OpenYSM bridge 正在重载中，请稍后再试。");
@@ -275,19 +390,6 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         }
         event.setCancelled(true);
         handleOpenYsmCommand(event.getPlayer(), "openysm", Arrays.copyOfRange(parts, 1, parts.length));
-    }
-
-    @EventHandler
-    public void onPlayerChatCommand(AsyncPlayerChatEvent event) {
-        String message = event.getMessage().trim();
-        String[] parts = message.split("\\s+");
-        if (parts.length == 0 || !isOpenYsmCommand(parts[0])) {
-            return;
-        }
-        event.setCancelled(true);
-        Player player = event.getPlayer();
-        String[] args = Arrays.copyOfRange(parts, 1, parts.length);
-        player.getScheduler().run(this, task -> handleOpenYsmCommand(player, "openysm", args), null);
     }
 
     private boolean isOpenYsmCommand(String command) {
@@ -372,6 +474,11 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         ysmClientLastSeenAt.put(playerId, now);
         if (ysmReadyClients.add(playerId)) {
             getLogger().info("OpenYSM client ready: " + player.getName() + " (" + playerId + ")");
+            // those who came into view before that were not told to it
+            player.getScheduler().runDelayed(this, task -> {
+                tellAboutAllInView(player);
+                sendAllFollowerMuteStatesTo(player);
+            }, null, 1L);
         }
         ysmNoResponseWarned.remove(playerId);
     }
@@ -398,7 +505,7 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         UUID id = player.getUniqueId();
         long now = System.currentTimeMillis();
         SyncSession active = syncSessions.get(id);
-        boolean busy = active != null && active.step > 0 && now - active.lastActivityAt < SYNC_SESSION_STALE_MILLIS;
+        boolean busy = active != null && active.isRunning(now);
         long since = now - lastResyncAt.getOrDefault(id, 0L);
         if (busy || since < RESYNC_SPACING_MILLIS) {
             if (resyncScheduled.add(id)) {
@@ -419,10 +526,7 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         player.getScheduler().runDelayed(this, task -> {
             sendVersionCheck(player);
             scheduleModelSync(player, RELOAD_MODEL_SYNC_DELAY_TICKS);
-            replayKnownModels(player);
-            if (relayPlayerState) {
-                sendAllPlayerStatesTo(player, true);
-            }
+            tellAboutAllInView(player);
             replayPersistedState(player);
         }, null, 20L);
     }
@@ -434,10 +538,7 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
             if (sendVersionOnJoin) {
                 sendVersionCheckIfNeeded(player);
             }
-            replayKnownModels(player);
-            if (relayPlayerState) {
-                sendAllPlayerStatesTo(player, true);
-            }
+            tellAboutAllInView(player);
             sendAllFollowerMuteStatesTo(player);
         }, null, 20L);
         if (sendVersionOnJoin) {
@@ -452,14 +553,10 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
-        ModelState model = playerModels.get(player.getUniqueId());
-        if (model != null) {
-            PersistedPlayerState state = persistedStates.computeIfAbsent(player.getUniqueId(), id -> new PersistedPlayerState());
-            state.modelId = model.modelId();
-            state.textureId = model.textureId();
-            savePlayerStates();
-        }
+        // what they wear is stored when they choose it: now it may be the default model in place of one that cannot be used for now
         restoreUntil.remove(player.getUniqueId());
+        modelSwitches.remove(player.getUniqueId());
+        cancelAll(modelReplays.remove(player.getUniqueId()));
         lastModelSyncRequest.remove(player.getUniqueId());
         ysmClientReadyAt.remove(player.getUniqueId());
         ysmClientLastSeenAt.remove(player.getUniqueId());
@@ -469,6 +566,10 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         resyncScheduled.remove(player.getUniqueId());
         lastResyncAt.remove(player.getUniqueId());
         syncAckClients.remove(player.getUniqueId());
+        budgets.remove(player.getUniqueId());
+        toldNumbers.remove(player.getUniqueId());
+        resyncRefusedAfter.remove(player.getUniqueId());
+        lastRefusedWarning.remove(player.getUniqueId());
         uploads.onQuit(player);
         if (mutedAnimationFollowers.remove(player.getUniqueId())) {
             broadcast(player, wrap(buildJoinAnimationFollowPacket(player.getEntityId(), false)), false);
@@ -480,6 +581,16 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         Player player = event.getPlayer();
         player.getScheduler().runDelayed(this, task -> resyncPlayerEntityModels(player), null, 20L);
         player.getScheduler().runDelayed(this, task -> resyncPlayerEntityModels(player), null, 60L);
+    }
+
+    /** The viewer's client makes a new entity for the player, which knows nothing about them. What is sent before it is there waits for it. */
+    @EventHandler
+    public void onPlayerTrackEntity(PlayerTrackEntityEvent event) {
+        if (event.getEntity() instanceof Player source && !source.getUniqueId().equals(event.getPlayer().getUniqueId())
+                && ysmReadyClients.contains(event.getPlayer().getUniqueId())) {
+            tellAbout(source, event.getPlayer(), false);
+            scheduleSettings(event.getPlayer(), source, SETTINGS_TICKS);
+        }
     }
 
     private void resyncPlayerEntityModels(Player player) {
@@ -494,14 +605,16 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         if (state != null) {
             broadcast(player, wrap(buildSetModelPacket(player.getEntityId(), state.modelId(), state.textureId(), "")), true);
         }
-        replayKnownModels(player);
-        if (relayPlayerState) {
-            sendAllPlayerStatesTo(player, true);
-            broadcastAllPlayerStates(true);
-        }
+        tellAboutAllInView(player);
+        toldNumbers.remove(player.getUniqueId()); // everybody's client has a new entity for the player
     }
 
     @EventHandler
+    public void onPlayerChangedWorld(PlayerChangedWorldEvent event) {
+        toldNumbers.remove(event.getPlayer().getUniqueId()); // the player's own client has a new one, too
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onProjectileLaunch(ProjectileLaunchEvent event) {
         ProjectileSource shooter = event.getEntity().getShooter();
         if (!(shooter instanceof Player player)) {
@@ -517,7 +630,7 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         }, null, 1L);
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onVehicleEnter(VehicleEnterEvent event) {
         if (!(event.getEntered() instanceof Player player)) {
             return;
@@ -541,6 +654,10 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         }
         ysmClientLastSeenAt.put(sender.getUniqueId(), System.currentTimeMillis());
         int packetId = inner[0] & 0xFF;
+        if (!budgetOf(sender).allows(packetId, inner.length)) {
+            warnRefused(sender, "more packets than a client does");
+            return;
+        }
         switch (packetId) {
             case C2S_VERSION_CHECK -> {
                 markYsmClientReady(sender);
@@ -568,7 +685,11 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
             case C2S_REQUEST_MODEL_RESYNC -> resyncPlayer(sender);
             case C2S_MODEL_SYNC_ACK -> handleModelSyncAck(sender, inner);
             case ModelUploadService.C2S_UPLOAD_START, ModelUploadService.C2S_UPLOAD_CHUNK,
-                    ModelUploadService.C2S_UPLOAD_FINISH, ModelUploadService.C2S_REVIEW -> uploads.handlePacket(sender, packetId, inner);
+                    ModelUploadService.C2S_UPLOAD_FINISH, ModelUploadService.C2S_REVIEW -> {
+                if (!uploads.handlePacket(sender, packetId, inner)) {
+                    warnRefused(sender, "uploads faster than they can be taken");
+                }
+            }
             default -> {
             }
         }
@@ -578,6 +699,9 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         long now = System.currentTimeMillis();
         Long last = lastManualModelResync.get(player.getUniqueId());
         if (last != null && now - last < MANUAL_MODEL_RESYNC_COOLDOWN_MILLIS) {
+            if (last.equals(resyncRefusedAfter.put(player.getUniqueId(), last))) {
+                return; // it was told already
+            }
             long waitSeconds = Math.max(1L, (MANUAL_MODEL_RESYNC_COOLDOWN_MILLIS - (now - last) + 999L) / 1000L);
             player.sendMessage(Component.text("YSM ", NamedTextColor.AQUA)
                     .append(Component.text("模型同步正在冷却，请等待 ", NamedTextColor.YELLOW))
@@ -590,11 +714,9 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         getLogger().info("Manual OpenYSM model resync requested by " + player.getName());
         syncSessions.remove(player.getUniqueId());
         player.getScheduler().runDelayed(this, task -> {
+            lastModelSyncRequest.remove(player.getUniqueId()); // the sync of the join may be a moment ago, and this one is not the same
             scheduleModelSync(player, 1L);
-            replayKnownModels(player);
-            if (relayPlayerState) {
-                sendAllPlayerStatesTo(player, true);
-            }
+            tellAboutAllInView(player);
             replayPersistedState(player);
         }, null, 1L);
     }
@@ -609,82 +731,106 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         } else {
             mutedAnimationFollowers.remove(sender.getUniqueId());
         }
-        broadcast(sender, wrap(buildJoinAnimationFollowPacket(sender.getEntityId(), following)), true);
+        relay(sender, wrap(buildJoinAnimationFollowPacket(sender.getEntityId(), following)));
     }
 
     private void relayPlayAnimationByName(Player sender, byte[] inner) {
-        int[] offset = {1};
-        String animationKey = readUtf(inner, offset);
+        String animationKey = ClientPackets.animationName(inner);
         if (animationKey == null) {
             return;
         }
         ensureFollowerMuteState(sender);
-        broadcast(sender, wrap(buildPlayerAnimationState(sender.getEntityId(), animationKey)), true);
+        relay(sender, wrap(buildPlayerAnimationState(sender.getEntityId(), animationKey)));
     }
 
     private void relayExecuteMolang(Player sender, byte[] inner) {
-        int[] offset = {1};
-        String expression = readUtf(inner, offset);
-        int entityId = readVarInt(inner, offset);
-        if (expression == null || entityId < 0) {
+        String expression = ClientPackets.executeMolang(inner, sender.getEntityId());
+        if (expression == null) {
+            warnRefused(sender, "a molang script that is too long or not for the own player");
             return;
         }
+        relaySetting(sender, ClientBudget.settingOf(expression), wrap(buildExecuteMolangPacket(sender.getEntityId(), expression)), false);
+        persistedStates.computeIfAbsent(sender.getUniqueId(), id -> new PersistedPlayerState()).addExpression(expression);
+        savePlayerStates();
+    }
+
+    private void relayCompleteFeedback(Player sender, byte[] inner) {
+        ClientPackets.Feedback feedback = ClientPackets.completeFeedback(inner, sender.getEntityId());
+        if (feedback == null) {
+            warnRefused(sender, "model settings that are empty, too many or not for the own player");
+            return;
+        }
+        PersistedPlayerState persisted = persistedStates.computeIfAbsent(sender.getUniqueId(), id -> new PersistedPlayerState());
+        persisted.modelHashId = feedback.modelHashId();
+        feedback.values().forEach(persisted::putMolangVar);
+        savePlayerStates();
+        relaySetting(sender, feedback.modelHashId() + " " + feedback.values().keySet(), wrap(buildMolangVarsPacket(sender.getEntityId(), feedback.modelHashId(), feedback.values())), true);
+    }
+
+    private static byte[] buildExecuteMolangPacket(int entityId, String expression) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write(S2C_EXECUTE_MOLANG);
         writeVarInt(out, 1);
         writeVarInt(out, entityId);
         writeUtf(out, expression);
-        broadcast(sender, wrap(out.toByteArray()), false);
-        PersistedPlayerState state = persistedStates.computeIfAbsent(sender.getUniqueId(), id -> new PersistedPlayerState());
-        state.expressions.add(expression);
-        trimExpressions(state);
-        savePlayerStates();
+        return out.toByteArray();
     }
 
-    private void relayCompleteFeedback(Player sender, byte[] inner) {
-        int[] offset = {1};
-        int modelHashId = readInt(inner, offset);
-        int entityId = readVarInt(inner, offset);
-        int count = readUnsignedByte(inner, offset);
-        if (entityId < 0 || count < 0) {
-            return;
-        }
-        List<MolangValue> values = new ArrayList<>(count);
-        for (int i = 0; i < count; i++) {
-            String key = readUtf(inner, offset);
-            float value = readFloat(inner, offset);
-            if (key != null && !key.isEmpty()) {
-                values.add(new MolangValue(key, value));
-            }
-        }
-        if (values.isEmpty()) {
-            return;
-        }
-        PersistedPlayerState persisted = persistedStates.computeIfAbsent(sender.getUniqueId(), id -> new PersistedPlayerState());
-        persisted.modelHashId = modelHashId;
-        for (MolangValue value : values) {
-            persisted.molangVars.put(value.key(), value.value());
-        }
-        savePlayerStates();
+    private static byte[] buildMolangVarsPacket(int entityId, int modelHashId, Map<String, Float> values) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write(S2C_PLAYER_STATE);
         writeVarInt(out, entityId);
         writeShort(out, 4096);
         writeInt(out, modelHashId);
         writeVarInt(out, values.size());
-        for (MolangValue value : values) {
-            writeUtf(out, value.key());
-            writeFloat(out, value.value());
+        for (Map.Entry<String, Float> entry : values.entrySet()) {
+            writeUtf(out, entry.getKey());
+            writeFloat(out, entry.getValue());
         }
-        broadcast(sender, wrap(out.toByteArray()), true);
+        return out.toByteArray();
     }
 
-    private void relayModelSync(Player sender, byte[] inner) {
-        byte[] relayed = Arrays.copyOf(inner, inner.length);
-        relayed[0] = (byte) S2C_MODEL_SYNC;
-        byte[] wrapped = wrap(relayed);
-        lastModelSync.put(sender.getUniqueId(), wrapped);
-        broadcast(sender, wrapped, false);
+    private ClientBudget budgetOf(Player player) {
+        return budgets.computeIfAbsent(player.getUniqueId(), id -> new ClientBudget());
+    }
+
+    /** For what a client caused; not for its settings, see {@link #relaySetting}. */
+    private void relay(Player sender, byte[] payload) {
+        relay(sender, payload, budgetOf(sender).allowsRelay(payload.length, Bukkit.getOnlinePlayers().size()));
+    }
+
+    private void relay(Player sender, byte[] payload, boolean allowed) {
+        if (allowed) {
+            broadcast(sender, payload, true);
+        } else {
+            warnRefused(sender, "what causes more packets to others than a client does");
+        }
+    }
+
+    /** @param name a newer packet with the same name takes the place of one that still waits */
+    private void relaySetting(Player sender, String name, byte[] payload, boolean includeSelf) {
+        if (budgetOf(sender).setting(name, payload, Bukkit.getOnlinePlayers().size(), includeSelf, (data, toSelf) -> broadcast(sender, data, toSelf))) {
+            relayWaitingSettings(sender);
+        }
+    }
+
+    private void relayWaitingSettings(Player sender) {
+        ClientBudget budget = budgetOf(sender);
+        sender.getScheduler().runDelayed(this, task -> {
+            if (budget.sendWaiting((data, toSelf) -> broadcast(sender, data, toSelf))) {
+                relayWaitingSettings(sender);
+            }
+        }, null, ClientBudget.LATER_MILLIS / 50L);
+    }
+
+    /** At most one line per player and half minute, whatever a client sends. */
+    private void warnRefused(Player sender, String what) {
+        long now = System.currentTimeMillis();
+        Long last = lastRefusedWarning.get(sender.getUniqueId());
+        if (last == null || now - last > 30_000L) {
+            lastRefusedWarning.put(sender.getUniqueId(), now);
+            getLogger().warning(sender.getName() + " sent " + what + "; not passed on");
+        }
     }
 
     private void beginModelSync(Player player) {
@@ -696,8 +842,7 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
             restoreUntil.put(player.getUniqueId(), System.currentTimeMillis() + 15000L);
         }
         SyncSession existing = syncSessions.get(player.getUniqueId());
-        if (existing != null && existing.step > 0 && existing.step < 4
-                && System.currentTimeMillis() - existing.lastActivityAt < SYNC_SESSION_STALE_MILLIS) {
+        if (existing != null && existing.isRunning(System.currentTimeMillis())) {
             getLogger().info("Skipped OpenYSM model sync for " + player.getName() + " because a session is already active at step " + existing.step);
             return;
         }
@@ -724,7 +869,6 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         long now = System.currentTimeMillis();
         Long last = lastModelSyncRequest.get(player.getUniqueId());
         if (last != null && now - last < MODEL_SYNC_REQUEST_DEBOUNCE_MILLIS) {
-            getLogger().info("Skipped OpenYSM model sync request for " + player.getName() + " due to debounce");
             return;
         }
         lastModelSyncRequest.put(player.getUniqueId(), now);
@@ -776,18 +920,29 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
                     return;
                 }
                 int count = readVarInt(decrypted, offset);
+                if (count < 0 || count > session.indexedFiles.size()) {
+                    warnRefused(player, "a request for " + count + " models with " + session.indexedFiles.size() + " in its index");
+                    return;
+                }
                 List<String> requested = new ArrayList<>();
                 for (int i = 0; i < count; i++) {
                     long hash1 = readVarLong(decrypted, offset);
                     long hash2 = readVarLong(decrypted, offset);
-                    requested.add(String.format("%016x%016x", hash1, hash2));
+                    requested.add(CacheFolder.fileName(hash1, hash2));
                 }
                 session.step = 3;
                 session.lastActivityAt = System.currentTimeMillis();
-                sendRequestedModelChunks(player, session, requested);
+                if (!requested.isEmpty()) {
+                    // the client knows the list now, and shows the models that it has: it does not have to wait for the others
+                    tellAboutAllInView(player);
+                    scheduleSettingsOfAll(player);
+                }
+                sendRequestedModelChunks(player, session, orderRequestedModels(player, session, requested));
             }
         } catch (Exception e) {
-            getLogger().warning("YSM model sync error for " + player.getName() + ": " + e.getMessage());
+            if (++session.unreadable >= MAX_UNREADABLE_PACKETS && syncSessions.remove(player.getUniqueId(), session)) {
+                getLogger().warning("YSM model sync with " + player.getName() + " stopped: " + session.unreadable + " packets that cannot be read, the last one: " + e.getMessage());
+            }
         }
     }
 
@@ -808,6 +963,11 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
                 + ", openysm.auth.*=" + player.hasPermission("openysm.auth.*")
                 + ", auth=" + allowedAuth + "/" + totalAuth + ")");
         writeVarInt(payload, allowedModels.size());
+        Set<String> indexedFiles = new HashSet<>();
+        for (ServerModelEntry model : allowedModels) {
+            indexedFiles.add(CacheFolder.fileName(model.hash1(), model.hash2()));
+        }
+        session.indexedFiles = indexedFiles;
         for (ServerModelEntry model : allowedModels) {
             writeVarLong(payload, model.hash1());
             writeVarLong(payload, model.hash2());
@@ -819,8 +979,9 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
             writeVarInt(payload, 32);
         }
 
-        writeVarInt(payload, modelPacks.size());
-        for (PackEntry pack : modelPacks) {
+        List<PackEntry> packs = modelPacks.stream().filter(pack -> pack.isFor(allowedModels)).toList();
+        writeVarInt(payload, packs.size());
+        for (PackEntry pack : packs) {
             writeUtf(payload, pack.path());
             if (pack.iconData() != null) {
                 writeVarInt(payload, 1);
@@ -850,94 +1011,215 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
             }
         }
         writeVarInt(payload, 0);
+        if (!ContentSums.append(payload, allowedModels.stream().map(ServerModelEntry::sum).toList()) && !sumsLeftOutReported.getAndSet(true)) {
+            getLogger().info("The model list with all icons is " + payload.size() / 1024 + " KB; the sums of the models do not fit into the packet and are left out");
+        }
         YsmCrypto.EncryptedPacket result = YsmCrypto.encrypt(payload.toByteArray(), session.clientNextKey, false);
         sendModelSyncPayload(player, result.data());
     }
 
+    /**
+     * The models this client asked for, limited to the index it was sent (a client cannot fetch a private or
+     * pending model by guessing its hash) and without repeats, ordered so that what the player will see first
+     * arrives first: its own model, then models other online players wear, then the rest in the client's order.
+     */
+    private List<String> orderRequestedModels(Player player, SyncSession session, List<String> requested) {
+        Set<String> wanted = new LinkedHashSet<>();
+        int dropped = 0;
+        for (String fileName : requested) {
+            if (session.indexedFiles.contains(fileName)) {
+                wanted.add(fileName);
+            } else {
+                dropped++;
+            }
+        }
+        if (dropped > 0) {
+            getLogger().warning("Dropped " + dropped + " OpenYSM model requests from " + player.getName() + " that were not in its index");
+        }
+        List<String> ordered = new ArrayList<>(wanted.size());
+        // On a first join the bridge has not recorded what the player wears yet: use the saved model, else the default one.
+        ModelState own = playerModels.get(player.getUniqueId());
+        PersistedPlayerState saved = persistedStates.get(player.getUniqueId());
+        String ownModel = own != null && own.modelId() != null ? own.modelId()
+                : saved != null && saved.modelId != null ? saved.modelId : defaultModelId;
+        if (!listed.byId().containsKey(ownModel)) {
+            ownModel = defaultModelId; // a saved model that was removed from the server: the player will wear the default
+        }
+        addWornModel(new ModelState(ownModel, null), wanted, ordered);
+        for (Player other : Bukkit.getOnlinePlayers()) {
+            if (!other.getUniqueId().equals(player.getUniqueId())) {
+                addWornModel(playerModels.get(other.getUniqueId()), wanted, ordered);
+            }
+        }
+        int worn = ordered.size();
+        ordered.addAll(wanted);
+        if (worn > 0) {
+            getLogger().info("Sending " + worn + " worn models first to " + player.getName() + " (" + ordered.size() + " requested)");
+        }
+        return ordered;
+    }
+
+    private void addWornModel(ModelState state, Set<String> wanted, List<String> ordered) {
+        if (state == null || state.modelId() == null) {
+            return;
+        }
+        ServerModelEntry entry = listed.byId().get(state.modelId());
+        if (entry == null) {
+            return;
+        }
+        String fileName = CacheFolder.fileName(entry.hash1(), entry.hash2());
+        if (wanted.remove(fileName)) {
+            ordered.add(fileName);
+        }
+    }
+
     private void sendRequestedModelChunks(Player player, SyncSession session, List<String> requested) {
-        session.outgoing = new java.util.ArrayDeque<>(requested);
         session.ackMode = syncAckClients.contains(player.getUniqueId());
         session.lastActivityAt = System.currentTimeMillis();
-        modelSyncExecutor.execute(() -> pumpModelChunks(player, session));
+        PlayerLine connection = PlayerLine.of(player);
+        if (connection == null && !blindLineReported.getAndSet(true)) {
+            getLogger().warning("The connection of a player cannot be looked at on this server version; models are sent at a fixed speed instead");
+        }
+        session.download = transfers.start(player.getName(), requested, lineOf(player, session, connection), (hash1, hash2, fileSize, offset, piece) -> {
+            session.pieceSizes.add(piece.length);
+            return modelPiece(session, hash1, hash2, fileSize, offset, piece);
+        }, connection == null ? BLIND_BYTES_PER_SECOND : MODEL_SYNC_BYTES_PER_SECOND, complete -> modelsSent(player, session, complete));
     }
 
     /**
-     * Sends model chunks on the shared sync thread. For clients that ack, it stops once
-     * {@link #SYNC_ACK_WINDOW_BYTES} are unconfirmed and continues when an ack arrives, so it never waits here
-     * and one slow player cannot hold up the others. Old clients get everything at once, as before.
+     * What waits for a player is what their connection holds back and one turn of pieces, never all the models. A client that confirms
+     * the pieces gets no more than {@link #SYNC_ACK_WINDOW_BYTES} ahead, so that keep-alives never wait long on a slow link.
      */
-    private void pumpModelChunks(Player player, SyncSession session) {
-        if (session.finished || syncSessions.get(player.getUniqueId()) != session) {
-            return;
-        }
-        Path cacheDir = Path.of("config", "yes_steve_model", "cache", "server");
-        try {
-            while (player.isOnline()) {
-                if (session.ackMode && session.sentBytes - session.ackedBytes >= SYNC_ACK_WINDOW_BYTES) {
-                    return;
-                }
-                if (session.fileData == null || session.fileOffset >= session.fileData.length) {
-                    String fileName = session.outgoing.poll();
-                    if (fileName == null) {
-                        break;
-                    }
-                    session.fileData = null;
-                    Path file = cacheDir.resolve(fileName);
-                    if (!Files.isRegularFile(file)) {
-                        continue;
-                    }
-                    try {
-                        byte[] data = Files.readAllBytes(file);
-                        int chunkCount = Math.max(1, (data.length + 30720 - 1) / 30720);
-                        session.chunkSize = Math.max(1, (data.length + chunkCount - 1) / chunkCount);
-                        session.fileHash1 = Long.parseUnsignedLong(fileName.substring(0, 16), 16);
-                        session.fileHash2 = Long.parseUnsignedLong(fileName.substring(16, 32), 16);
-                        session.fileName = fileName;
-                        session.fileOffset = 0;
-                        session.fileData = data;
-                    } catch (Exception e) {
-                        getLogger().warning("Failed to read YSM cache " + fileName + " for " + player.getName() + ": " + e.getMessage());
-                        continue;
-                    }
-                    if (session.fileData.length == 0) {
-                        session.fileData = null;
-                        continue;
-                    }
-                }
-                byte[] fileData = session.fileData;
-                int offset = session.fileOffset;
-                int length = Math.min(session.chunkSize, fileData.length - offset);
-                int garbageLen = 16 + session.random.nextInt(48);
-                ByteArrayOutputStream payload = new ByteArrayOutputStream();
-                writeGarbageHeader(payload, garbageLen, randomBytes(session.random, garbageLen));
-                writeVarInt(payload, 5);
-                writeVarLong(payload, session.fileHash1);
-                writeVarLong(payload, session.fileHash2);
-                writeVarInt(payload, fileData.length);
-                writeVarInt(payload, offset);
-                writeVarInt(payload, length);
-                payload.write(fileData, offset, length);
-                byte[] encrypted;
+    private ModelTransfers.Line lineOf(Player player, SyncSession session, PlayerLine connection) {
+        return (packets, result) -> {
+            Runnable gone = () -> result.done(0, ModelTransfers.LineState.GONE);
+            ScheduledTask planned = player.getScheduler().run(this, task -> {
+                int sent = 0;
+                ModelTransfers.LineState state = ModelTransfers.LineState.READY;
                 try {
-                    encrypted = YsmCrypto.encrypt(payload.toByteArray(), session.key1, false).data();
-                } catch (Exception e) {
-                    getLogger().warning("Failed to send YSM cache " + session.fileName + " to " + player.getName() + ": " + e.getMessage());
-                    session.fileData = null;
-                    continue;
+                    for (byte[] packet : packets) {
+                        state = lineState(player, session, connection);
+                        if (state != ModelTransfers.LineState.READY) {
+                            break;
+                        }
+                        player.sendPluginMessage(this, channel, packet);
+                        sent++;
+                        session.sentBytes += session.pieceSizes.remove();
+                    }
+                } catch (RuntimeException e) {
+                    getLogger().warning("Sending models to " + player.getName() + " failed: " + e);
+                    state = ModelTransfers.LineState.GONE;
                 }
-                throttleModelSync(encrypted.length);
-                sendModelSyncPayload(player, encrypted);
-                session.fileOffset = offset + length;
-                session.sentBytes += length;
-                session.lastActivityAt = System.currentTimeMillis();
+                result.done(sent, state);
+            }, gone);
+            if (planned == null) {
+                gone.run();
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        };
+    }
+
+    private ModelTransfers.LineState lineState(Player player, SyncSession session, PlayerLine connection) {
+        if (!player.isOnline() || syncSessions.get(player.getUniqueId()) != session) {
+            return ModelTransfers.LineState.GONE;
+        }
+        if (session.ackMode && session.sentBytes - session.ackedBytes >= SYNC_ACK_WINDOW_BYTES) {
+            if (System.currentTimeMillis() - session.lastActivityAt <= SYNC_ACK_STALL_MILLIS) {
+                return ModelTransfers.LineState.FULL;
+            }
+            session.ackMode = false;
+            getLogger().warning("No model sync acks from " + player.getName() + " for " + SYNC_ACK_STALL_MILLIS / 1000 + " s; going by its connection alone");
+        }
+        return connection == null || connection.isWritable() ? ModelTransfers.LineState.READY : ModelTransfers.LineState.FULL;
+    }
+
+    private static byte[] modelPiece(SyncSession session, long hash1, long hash2, int fileSize, int offset, byte[] piece) throws Exception {
+        int garbageLen = 16 + session.random.nextInt(48);
+        ByteArrayOutputStream payload = new ByteArrayOutputStream(piece.length + 128);
+        writeGarbageHeader(payload, garbageLen, randomBytes(session.random, garbageLen));
+        writeVarInt(payload, 5);
+        writeVarLong(payload, hash1);
+        writeVarLong(payload, hash2);
+        writeVarInt(payload, fileSize);
+        writeVarInt(payload, offset);
+        writeVarInt(payload, piece.length);
+        payload.writeBytes(piece);
+        return modelSyncPacket(YsmCrypto.encrypt(payload.toByteArray(), session.key1, false).data());
+    }
+
+    private void modelsSent(Player player, SyncSession session, boolean complete) {
+        if (!syncSessions.remove(player.getUniqueId(), session) || !complete) {
             return;
         }
-        session.finished = true;
-        syncSessions.remove(player.getUniqueId(), session);
-        player.getScheduler().runDelayed(this, delayed -> replayPersistedState(player), null, 40L);
+        player.getScheduler().runDelayed(this, delayed -> {
+            replayPersistedState(player);
+            tellAboutAllInView(player);
+            scheduleSettingsOfAll(player);
+        }, null, 40L);
+    }
+
+    private void scheduleSettingsOfAll(Player viewer) {
+        for (Player source : Bukkit.getOnlinePlayers()) {
+            scheduleSettings(viewer, source, SETTINGS_TICKS_AFTER_SYNC);
+        }
+    }
+
+    private record SettingsPair(UUID viewer, UUID source) { }
+
+    /** Compared by identity: every run is one of its own. */
+    private static final class SettingsRun {
+        private final long lastAtMillis;
+
+        private SettingsRun(long lastAtMillis) {
+            this.lastAtMillis = lastAtMillis;
+        }
+    }
+
+    /**
+     * Sends the viewer the stored settings of a player (the scripts their model settings ran), at each of the delays. Each time it is
+     * what is stored by then, sent by the player's own scheduler like every change they make, so a newer change is never undone. Takes
+     * the place of what was planned for the two before, except that its last time is kept if that is later.
+     */
+    private void scheduleSettings(Player viewer, Player source, long[] delaysTicks) {
+        PersistedPlayerState state = persistedStates.get(source.getUniqueId());
+        if (!relayPlayerState && (state == null || state.expressions().isEmpty() && state.molangVars().isEmpty())) {
+            return;
+        }
+        SettingsPair pair = new SettingsPair(viewer.getUniqueId(), source.getUniqueId());
+        long now = System.currentTimeMillis();
+        long lastDelay = delaysTicks[delaysTicks.length - 1];
+        SettingsRun run = settingsRuns.compute(pair, (key, old) ->
+                new SettingsRun(Math.max(now + lastDelay * 50L, old == null ? 0L : old.lastAtMillis)));
+        for (long delay : delaysTicks) {
+            sendSettingsLater(viewer, source, pair, run, delay);
+        }
+        long rest = (run.lastAtMillis - now + 49L) / 50L;
+        if (rest > lastDelay) {
+            sendSettingsLater(viewer, source, pair, run, rest);
+        }
+        Runnable forget = () -> settingsRuns.remove(pair, run);
+        if (source.getScheduler().runDelayed(this, task -> forget.run(), forget, rest + 20L) == null) {
+            forget.run();
+        }
+    }
+
+    private void sendSettingsLater(Player viewer, Player source, SettingsPair pair, SettingsRun run, long delayTicks) {
+        source.getScheduler().runDelayed(this, task -> {
+            if (settingsRuns.get(pair) != run || !viewer.isOnline()) {
+                return;
+            }
+            PersistedPlayerState state = persistedStates.get(source.getUniqueId());
+            for (String expression : state == null ? List.<String>of() : state.expressions()) {
+                send(viewer, wrap(buildExecuteMolangPacket(source.getEntityId(), expression)));
+            }
+            Map<String, Float> molangVars = state == null ? Map.of() : state.molangVars();
+            if (!molangVars.isEmpty() && state.modelHashId != 0) {
+                send(viewer, wrap(buildMolangVarsPacket(source.getEntityId(), state.modelHashId, molangVars)));
+            }
+            // at once they come from tellAbout
+            if (relayPlayerState && delayTicks > 1L && (source.getUniqueId().equals(viewer.getUniqueId()) || source.isTrackedBy(viewer))) {
+                send(viewer, wrap(buildPlayerState(source, true)));
+            }
+        }, null, delayTicks);
     }
 
     private void handleModelSyncAck(Player player, byte[] inner) {
@@ -949,75 +1231,41 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         }
         long received = readVarLong(inner, offset);
         SyncSession session = syncSessions.get(player.getUniqueId());
-        if (session == null || session.outgoing == null || session.finished) {
+        if (session == null) {
             return;
         }
-        modelSyncExecutor.execute(() -> {
-            long confirmed = Math.min(received, session.sentBytes);
-            if (confirmed > session.ackedBytes) {
-                session.ackedBytes = confirmed;
-                session.lastActivityAt = System.currentTimeMillis();
-            }
-            pumpModelChunks(player, session);
-        });
-    }
-
-    /** Ack-capable clients that stopped confirming: send them the rest unpaced, like an old client. */
-    private void checkStalledModelSyncs() {
-        long now = System.currentTimeMillis();
-        for (Map.Entry<UUID, SyncSession> entry : syncSessions.entrySet()) {
-            SyncSession session = entry.getValue();
-            if (session.ackMode && session.outgoing != null && !session.finished && now - session.lastActivityAt > SYNC_ACK_STALL_MILLIS) {
-                Player player = Bukkit.getPlayer(entry.getKey());
-                if (player == null) {
-                    continue;
-                }
-                modelSyncExecutor.execute(() -> {
-                    if (session.ackMode && !session.finished) {
-                        session.ackMode = false;
-                        getLogger().warning("No model sync acks from " + player.getName() + " for " + SYNC_ACK_STALL_MILLIS / 1000
-                                + " s; sending the rest unpaced");
-                        pumpModelChunks(player, session);
-                    }
-                });
-            }
-        }
-    }
-
-    private void throttleModelSync(int bytes) throws InterruptedException {
-        synchronized (modelSyncBandwidthLock) {
-            while (true) {
-                long now = System.nanoTime();
-                long elapsed = now - modelSyncWindowStartedAt;
-                if (elapsed >= 1_000_000_000L) {
-                    modelSyncWindowStartedAt = now;
-                    modelSyncBytesInWindow = 0L;
-                }
-                if (modelSyncBytesInWindow + bytes <= MODEL_SYNC_BYTES_PER_SECOND) {
-                    modelSyncBytesInWindow += bytes;
-                    return;
-                }
-                long sleepMillis = Math.max(1L, (1_000_000_000L - elapsed) / 1_000_000L);
-                modelSyncBandwidthLock.wait(sleepMillis);
-            }
+        long confirmed = Math.min(received, session.sentBytes);
+        if (confirmed > session.ackedBytes) {
+            session.ackedBytes = confirmed;
+            session.lastActivityAt = System.currentTimeMillis();
         }
     }
 
     private void sendModelSyncPayload(Player player, byte[] encrypted) {
-        ByteArrayOutputStream inner = new ByteArrayOutputStream();
-        inner.write(C2S_MODEL_SYNC - 1); // S2C_MODEL_SYNC = 1
-        inner.writeBytes(encrypted);
         // Model sync only runs for clients that initiated the YSM handshake, so deliver it raw
         // (bypass the ready filter) to avoid any chance of dropping sync chunks mid-transfer.
-        sendRaw(player, wrap(inner.toByteArray()));
+        sendRaw(player, modelSyncPacket(encrypted));
+    }
+
+    private static byte[] modelSyncPacket(byte[] encrypted) {
+        ByteArrayOutputStream inner = new ByteArrayOutputStream(encrypted.length + 1);
+        inner.write(S2C_MODEL_SYNC);
+        inner.writeBytes(encrypted);
+        return wrap(inner.toByteArray());
     }
 
     private void relayAnimationExpression(Player sender, byte[] inner) {
+        byte[] numbers = ClientPackets.animationExpression(inner);
+        if (numbers == null) {
+            warnRefused(sender, "an animation expression with a wrong length");
+            return;
+        }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write(S2C_ANIMATION_EXPRESSION);
         writeVarInt(out, sender.getEntityId());
-        out.writeBytes(Arrays.copyOfRange(inner, 1, inner.length));
-        broadcast(sender, wrap(out.toByteArray()), true);
+        out.writeBytes(numbers);
+        byte[] payload = wrap(out.toByteArray());
+        relay(sender, payload, budgetOf(sender).allowsSyncRelay(payload.length, Bukkit.getOnlinePlayers().size()));
     }
 
     private void relaySwitchModel(Player sender, byte[] inner) {
@@ -1027,14 +1275,21 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         if (modelId == null || textureId == null) {
             return;
         }
+        if (!isUsableModelName(listed, modelId, textureId)) {
+            warnRefused(sender, "a model or texture name longer than " + ModelSwitchPacer.MAX_NAME_LENGTH + " characters");
+        }
         PersistedPlayerState saved = persistedStates.get(sender.getUniqueId());
         Long restoring = restoreUntil.get(sender.getUniqueId());
-        if (saved != null && saved.modelId != null && restoring != null && System.currentTimeMillis() < restoring && !saved.modelId.equals(modelId)) {
-            replayPersistedState(sender);
+        boolean keepsSaved = saved != null && saved.modelId != null && restoring != null && System.currentTimeMillis() < restoring && !saved.modelId.equals(modelId);
+        if (keepsSaved || !mayWear(sender, modelId, textureId)) {
+            answerModelSwitch(sender, ModelSwitchPacer.REFUSED);
             return;
         }
-        if (!canUseModel(sender, modelId)) {
-            replayPersistedState(sender);
+        ModelState worn = playerModels.get(sender.getUniqueId());
+        if (worn != null && worn.modelId().equals(modelId) && saved != null && saved.modelId != null && !saved.modelId.equals(modelId)) {
+            // Clients name what they wear at the end of each sync. This model was only put on the player until their own can be used
+            // again, so it is no choice. The texture may be another one: a client that has not loaded the model does not know its textures.
+            answerModelSwitch(sender, ModelSwitchPacer.REFUSED);
             return;
         }
         restoreUntil.remove(sender.getUniqueId());
@@ -1042,29 +1297,62 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         PersistedPlayerState persisted = persistedStates.computeIfAbsent(sender.getUniqueId(), id -> new PersistedPlayerState());
         persisted.modelId = modelId;
         persisted.textureId = textureId;
+        persisted.clientLocal = !isOnServer(modelId);
         savePlayerStates();
-        byte[] payload = wrap(buildSetModelPacket(sender.getEntityId(), modelId, textureId, ""));
-        broadcast(sender, payload, true);
-        scheduleModelStateReplays(sender, modelId, textureId);
+        answerModelSwitch(sender, ModelSwitchPacer.CHANGED);
     }
 
-    private void scheduleModelStateReplays(Player source, String modelId, String textureId) {
-        scheduleModelStateReplay(source, modelId, textureId, 20L);
-        scheduleModelStateReplay(source, modelId, textureId, 60L);
-        scheduleModelStateReplay(source, modelId, textureId, 140L);
+    /** Tells the clients about a model switch, now or, when the player switches too quickly, once for all switches until then. */
+    private void answerModelSwitch(Player sender, int reason) {
+        ModelSwitchPacer pacer = modelSwitches.computeIfAbsent(sender.getUniqueId(), id -> new ModelSwitchPacer());
+        long delayMillis = pacer.request(reason);
+        if (delayMillis == 0L) {
+            sendModelSwitch(sender, pacer.take());
+        } else if (delayMillis > 0L) {
+            sender.getScheduler().runDelayed(this, task -> {
+                int reasons = pacer.take();
+                if (sender.isOnline()) {
+                    sendModelSwitch(sender, reasons);
+                }
+            }, pacer::take, (delayMillis + 49L) / 50L);
+        }
     }
 
-    private void scheduleModelStateReplay(Player source, String modelId, String textureId, long delayTicks) {
-        source.getScheduler().runDelayed(this, task -> {
-            if (!source.isOnline()) {
-                return;
+    private void sendModelSwitch(Player sender, int reasons) {
+        ModelState state = playerModels.get(sender.getUniqueId());
+        if ((reasons & ModelSwitchPacer.CHANGED) == 0 || state == null) {
+            replayPersistedState(sender, false);
+            return;
+        }
+        broadcast(sender, wrap(buildSetModelPacket(sender.getEntityId(), state.modelId(), state.textureId(), "")), true);
+        scheduleModelStateReplays(sender);
+        tellNumbersAgain(sender);
+    }
+
+    /** Repeats the player's model a few times for clients that were not ready for it. Repeats still to come from an earlier call are dropped. */
+    private void scheduleModelStateReplays(Player source) {
+        List<ScheduledTask> replays = new ArrayList<>(MODEL_REPLAY_TICKS.length);
+        for (long delayTicks : MODEL_REPLAY_TICKS) {
+            ScheduledTask replay = source.getScheduler().runDelayed(this, task -> replayModelState(source), null, delayTicks);
+            if (replay != null) {
+                replays.add(replay);
             }
-            ModelState current = playerModels.get(source.getUniqueId());
-            if (current == null || !current.modelId().equals(modelId) || !current.textureId().equals(textureId)) {
-                return;
-            }
-            broadcast(source, wrap(buildSetModelPacketWithoutAnimation(source.getEntityId(), modelId, textureId)), true);
-        }, null, delayTicks);
+        }
+        cancelAll(modelReplays.put(source.getUniqueId(), replays));
+    }
+
+    private static void cancelAll(List<ScheduledTask> tasks) {
+        if (tasks != null) {
+            tasks.forEach(ScheduledTask::cancel);
+        }
+    }
+
+    private void replayModelState(Player source) {
+        ModelState state = playerModels.get(source.getUniqueId());
+        if (source.isOnline() && state != null) {
+            broadcast(source, wrap(buildSetModelPacketWithoutAnimation(source.getEntityId(), state.modelId(), state.textureId())), true);
+            tellNumbersAgain(source);
+        }
     }
 
     private void relayPlayAnimation(Player sender, byte[] inner) {
@@ -1072,7 +1360,7 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         int animationIndex = readVarInt(inner, offset);
         String category = readUtf(inner, offset);
         if (animationIndex < 0) {
-            broadcast(sender, wrap(buildPlayerAnimationState(sender.getEntityId(), "")), true);
+            relay(sender, wrap(buildPlayerAnimationState(sender.getEntityId(), "")));
             return;
         }
 
@@ -1080,7 +1368,7 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         if (state == null) {
             return;
         }
-        AnimationCatalog catalog = animations.get(state.modelId());
+        ModelLibrary.AnimationCatalog catalog = animations.get(state.modelId());
         if (catalog == null) {
             return;
         }
@@ -1089,12 +1377,12 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
             return;
         }
         ensureFollowerMuteState(sender);
-        broadcast(sender, wrap(buildPlayerAnimationState(sender.getEntityId(), animationKey)), true);
+        relay(sender, wrap(buildPlayerAnimationState(sender.getEntityId(), animationKey)));
     }
 
     private void ensureFollowerMuteState(Player sender) {
         if (mutedAnimationFollowers.contains(sender.getUniqueId())) {
-            broadcast(sender, wrap(buildJoinAnimationFollowPacket(sender.getEntityId(), true)), true);
+            relay(sender, wrap(buildJoinAnimationFollowPacket(sender.getEntityId(), true)));
         }
     }
 
@@ -1118,55 +1406,71 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         }, null);
     }
 
-    private void replayKnownModels(Player target) {
-        for (byte[] payload : lastModelSync.values()) {
-            send(target, payload);
-        }
+    /** What everybody in the viewer's sight, and the viewer, look like now. Who comes into view later is told about then. */
+    private void tellAboutAllInView(Player viewer) {
         for (Player source : Bukkit.getOnlinePlayers()) {
+            tellAbout(source, viewer, true);
+        }
+    }
+
+    /** @param onlyInView not when the viewer does not see the player */
+    private void tellAbout(Player source, Player viewer, boolean onlyInView) {
+        source.getScheduler().run(this, task -> {
+            if (!source.isOnline() || onlyInView && !source.getUniqueId().equals(viewer.getUniqueId()) && !source.isTrackedBy(viewer)) {
+                return;
+            }
             ModelState state = playerModels.get(source.getUniqueId());
             if (state != null) {
-                send(target, wrap(buildSetModelPacketWithoutAnimation(source.getEntityId(), state.modelId(), state.textureId())));
+                send(viewer, wrap(buildSetModelPacketWithoutAnimation(source.getEntityId(), state.modelId(), state.textureId())));
             }
-        }
+            if (relayPlayerState) {
+                send(viewer, wrap(buildPlayerState(source, true)));
+            }
+        }, null);
     }
 
     private void replayPersistedState(Player player) {
+        replayPersistedState(player, true);
+    }
+
+    /** @param scriptsToAll false when only the player's own client has to be put back: up to 128 scripts, which the others have already run */
+    private void replayPersistedState(Player player, boolean scriptsToAll) {
         PersistedPlayerState state = persistedStates.get(player.getUniqueId());
         if (state == null) {
-            applyDefaultModel(player);
+            applyDefaultModel(player, true);
             return;
         }
-        if (state.modelId != null && state.textureId != null && canUseModel(player, state.modelId)) {
+        Listed now = listed;
+        boolean deleted = state.modelId != null && !state.clientLocal && !now.has(state.modelId);
+        boolean forNow = deleted && now.isMissingForNow(state.modelId);
+        if (deleted && !forNow && !state.modelId.equals(defaultModelId)) {
+            getLogger().info(player.getName() + " wore '" + state.modelId + "', which this server does not have any more; back to the default model");
+        }
+        if (state.modelId != null && state.textureId != null && !deleted && mayWear(now, player, state.modelId, state.textureId)) {
             playerModels.put(player.getUniqueId(), new ModelState(state.modelId, state.textureId));
             broadcast(player, wrap(buildSetModelPacket(player.getEntityId(), state.modelId, state.textureId, "")), true);
-            scheduleModelStateReplays(player, state.modelId, state.textureId);
+            scheduleModelStateReplays(player);
+            tellNumbersAgain(player);
         } else {
-            applyDefaultModel(player);
+            // An empty list says nothing, and the next one may be there by now. A permission that somebody has to make exact costs no choice either.
+            applyDefaultModel(player, !forNow && !now.byId().isEmpty() && (deleted || !authNodes(now).isUnclear(state.modelId, player::hasPermission)));
         }
-        for (String expression : state.expressions) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            out.write(S2C_EXECUTE_MOLANG);
-            writeVarInt(out, 1);
-            writeVarInt(out, player.getEntityId());
-            writeUtf(out, expression);
-            broadcast(player, wrap(out.toByteArray()), true);
-        }
-        if (state.modelHashId != 0 && !state.molangVars.isEmpty()) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            out.write(S2C_PLAYER_STATE);
-            writeVarInt(out, player.getEntityId());
-            writeShort(out, 4096);
-            writeInt(out, state.modelHashId);
-            writeVarInt(out, state.molangVars.size());
-            for (Map.Entry<String, Float> entry : state.molangVars.entrySet()) {
-                writeUtf(out, entry.getKey());
-                writeFloat(out, entry.getValue());
+        for (String expression : state.expressions()) {
+            byte[] payload = wrap(buildExecuteMolangPacket(player.getEntityId(), expression));
+            if (scriptsToAll) {
+                broadcast(player, payload, true);
+            } else {
+                send(player, payload);
             }
-            broadcast(player, wrap(out.toByteArray()), true);
+        }
+        Map<String, Float> molangVars = state.molangVars();
+        if (state.modelHashId != 0 && !molangVars.isEmpty()) {
+            broadcast(player, wrap(buildMolangVarsPacket(player.getEntityId(), state.modelHashId, molangVars)), true);
         }
     }
 
-    private void applyDefaultModel(Player player) {
+    /** @param forGood also when the player comes back; false while their own model cannot be used for now */
+    private void applyDefaultModel(Player player, boolean forGood) {
         if (defaultModelId == null || defaultModelId.isBlank() || defaultTextureId == null || defaultTextureId.isBlank()) {
             return;
         }
@@ -1174,49 +1478,165 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
             return;
         }
         playerModels.put(player.getUniqueId(), new ModelState(defaultModelId, defaultTextureId));
-        PersistedPlayerState state = persistedStates.computeIfAbsent(player.getUniqueId(), id -> new PersistedPlayerState());
-        state.modelId = defaultModelId;
-        state.textureId = defaultTextureId;
         broadcast(player, wrap(buildSetModelPacket(player.getEntityId(), defaultModelId, defaultTextureId, "")), true);
-        scheduleModelStateReplays(player, defaultModelId, defaultTextureId);
-        savePlayerStates();
+        scheduleModelStateReplays(player);
+        tellNumbersAgain(player);
+        if (forGood) {
+            PersistedPlayerState state = persistedStates.computeIfAbsent(player.getUniqueId(), id -> new PersistedPlayerState());
+            state.modelId = defaultModelId;
+            state.textureId = defaultTextureId;
+            state.clientLocal = false;
+            savePlayerStates();
+        }
     }
+
+    /** The file has parts that could not be read, and there is no copy of it yet. */
+    private boolean stateCopyNeeded;
+    /** The file is there, but it could not be opened. It is tried again until that works, and nothing is saved before. */
+    private boolean statesUnread;
+    /** It was taken away before it could be read. Whoever did that may bring it back, and then it counts. */
+    private boolean statesMissed;
+    /** What the file was like after it was written here, once it is missed. */
+    private Object statesWritten;
+    /** So long after its last change a file that is brought back is taken for whole. An upload may write it in place. */
+    private static final long STATES_SETTLED_MILLIS = 3_000L;
+    private volatile boolean closing;
 
     private void loadPlayerStates() {
-        persistedStates.clear();
-        Path path = playerStatePath();
-        if (!Files.isRegularFile(path)) {
-            return;
-        }
-        try {
-            JsonObject root = JsonParser.parseString(Files.readString(path, StandardCharsets.UTF_8)).getAsJsonObject();
-            for (Map.Entry<String, JsonElement> entry : root.entrySet()) {
-                UUID uuid = UUID.fromString(entry.getKey());
-                JsonObject obj = entry.getValue().getAsJsonObject();
-                PersistedPlayerState state = new PersistedPlayerState();
-                if (obj.has("modelId")) state.modelId = obj.get("modelId").getAsString();
-                if (obj.has("textureId")) state.textureId = obj.get("textureId").getAsString();
-                if (obj.has("modelHashId")) state.modelHashId = obj.get("modelHashId").getAsInt();
-                if (obj.has("expressions") && obj.get("expressions").isJsonArray()) {
-                    for (JsonElement element : obj.getAsJsonArray("expressions")) {
-                        state.expressions.add(element.getAsString());
-                    }
-                }
-                if (obj.has("molangVars") && obj.get("molangVars").isJsonObject()) {
-                    for (Map.Entry<String, JsonElement> var : obj.getAsJsonObject("molangVars").entrySet()) {
-                        state.molangVars.put(var.getKey(), var.getValue().getAsFloat());
-                    }
-                }
-                persistedStates.put(uuid, state);
+        synchronized (stateFileLock) {
+            flushPlayerStates();
+            if (!statesChanged.get() && !statesAreBroughtBack()) { // else the file is older than what is known, because it could not be written, or not whole yet
+                readPlayerStates(true);
             }
-            getLogger().info("Loaded " + persistedStates.size() + " persisted OpenYSM player states");
-        } catch (Exception e) {
-            getLogger().warning("Failed to load persisted OpenYSM player states: " + e.getMessage());
         }
     }
 
-    private void savePlayerStates() {
+    /** @param instead what the file says counts more than what is known; else it only adds the players who are not known */
+    private void readPlayerStates(boolean instead) {
+        Path path = playerStatePath();
+        if (Files.notExists(path)) {
+            statesMissed |= statesUnread;
+            statesUnread = false;
+            if (instead) {
+                persistedStates.clear();
+            }
+            return;
+        }
+        boolean own = statesMissed && !statesAreBroughtBack(); // written here: the one from before may still come
+        if (statesMissed && !own) {
+            statesChanged.set(true); // who came meanwhile may not be in it
+        }
+        byte[] bytes;
         try {
+            bytes = Files.readAllBytes(path);
+            statesUnread = false;
+            statesMissed = own;
+        } catch (IOException e) {
+            if (!statesUnread) {
+                getLogger().warning(path + " cannot be read (" + e + "). It is tried again, and nothing is saved until then");
+            }
+            statesUnread = true;
+            return;
+        }
+        // the states stay in place while the file is read: a player who joins meanwhile must not get the default model
+        Set<UUID> before = new HashSet<>(persistedStates.keySet());
+        Map<UUID, PersistedPlayerState> loaded = new HashMap<>();
+        int dropped = 0;
+        int unreadable = 0;
+        try {
+            String text = new String(bytes, StandardCharsets.UTF_8);
+            unreadable += Arrays.equals(bytes, text.getBytes(StandardCharsets.UTF_8)) ? 0 : 1; // not all of it is text
+            // entry by entry, so that what comes before a broken part is not lost with it
+            var json = new com.google.gson.stream.JsonReader(new java.io.StringReader(text));
+            json.beginObject();
+            while (json.hasNext()) {
+                String id = json.nextName();
+                JsonElement value = JsonParser.parseReader(json);
+                try {
+                    PersistedPlayerState state = new PersistedPlayerState();
+                    dropped += readPlayerState(value.getAsJsonObject(), state);
+                    loaded.put(UUID.fromString(id), state);
+                } catch (RuntimeException e) {
+                    unreadable++;
+                }
+            }
+            json.endObject();
+        } catch (Exception e) {
+            unreadable++;
+            getLogger().warning("Failed to load persisted OpenYSM player states: " + e.getMessage());
+        }
+        boolean others = false;
+        for (Map.Entry<UUID, PersistedPlayerState> entry : loaded.entrySet()) {
+            // who joined before the file could be read: the default model was only put on them, anything else they chose
+            others |= entry.getValue() != persistedStates.merge(entry.getKey(), entry.getValue(),
+                    (known, stored) -> instead || known.modelId == null || known.modelId.equals(defaultModelId) ? stored : known);
+        }
+        if (instead && unreadable == 0) {
+            before.removeAll(loaded.keySet());
+            persistedStates.keySet().removeAll(before);
+        }
+        getLogger().info("Loaded " + loaded.size() + " persisted OpenYSM player states");
+        if (dropped > 0) {
+            getLogger().warning("Left out " + dropped + " stored molang scripts that are empty or longer than " + ClientPackets.MAX_EXPRESSION_LENGTH + " characters");
+        }
+        stateCopyNeeded = unreadable > 0 || others;
+        try {
+            keepDamagedStates();
+        } catch (IOException e) {
+            getLogger().warning(path + " is damaged and cannot be copied (" + e + "); nothing is saved until it can be");
+        }
+    }
+
+    /** Returns how many scripts were left out. */
+    private static int readPlayerState(JsonObject obj, PersistedPlayerState state) {
+        int dropped = 0;
+        if (obj.has("modelId")) state.modelId = obj.get("modelId").getAsString();
+        if (obj.has("textureId")) state.textureId = obj.get("textureId").getAsString();
+        if (obj.has("clientLocal")) state.clientLocal = obj.get("clientLocal").getAsBoolean();
+        if (obj.has("modelHashId")) state.modelHashId = obj.get("modelHashId").getAsInt();
+        if (obj.has("expressions") && obj.get("expressions").isJsonArray()) {
+            for (JsonElement element : obj.getAsJsonArray("expressions")) {
+                if (!state.addExpression(element.getAsString())) {
+                    dropped++;
+                }
+            }
+        }
+        if (obj.has("molangVars") && obj.get("molangVars").isJsonObject()) {
+            for (Map.Entry<String, JsonElement> var : obj.getAsJsonObject("molangVars").entrySet()) {
+                state.putMolangVar(var.getKey(), var.getValue().getAsFloat());
+            }
+        }
+        return dropped;
+    }
+
+    /** What could not be read is not written again, so it must stay somewhere. */
+    private void keepDamagedStates() throws IOException {
+        if (stateCopyNeeded) {
+            Path copy = DamagedFile.keep(playerStatePath());
+            stateCopyNeeded = false;
+            getLogger().warning("player-states.json could not be read completely; it is kept as " + copy.getFileName());
+        }
+    }
+
+    /** The states changed. They are written by {@link #flushPlayerStates} a little later, once for everything that changed until then. */
+    private void savePlayerStates() {
+        statesChanged.set(true);
+    }
+
+    private void flushPlayerStates() {
+        synchronized (stateFileLock) {
+            if (statesUnread || statesAreBroughtBack() && (closing || !statesAreStillComing())) {
+                readPlayerStates(false);
+            }
+            if (!statesUnread && !statesAreBroughtBack() && statesChanged.getAndSet(false)) { // else the few players of now would take the place of all
+                writePlayerStates();
+            }
+        }
+    }
+
+    private void writePlayerStates() {
+        try {
+            keepDamagedStates();
             Path path = playerStatePath();
             Files.createDirectories(path.getParent());
             JsonObject root = new JsonObject();
@@ -1225,22 +1645,53 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
                 JsonObject obj = new JsonObject();
                 if (state.modelId != null) obj.addProperty("modelId", state.modelId);
                 if (state.textureId != null) obj.addProperty("textureId", state.textureId);
+                if (state.clientLocal) obj.addProperty("clientLocal", true);
                 obj.addProperty("modelHashId", state.modelHashId);
                 JsonObject vars = new JsonObject();
-                for (Map.Entry<String, Float> var : state.molangVars.entrySet()) {
+                for (Map.Entry<String, Float> var : state.molangVars().entrySet()) {
                     vars.addProperty(var.getKey(), var.getValue());
                 }
                 obj.add("molangVars", vars);
                 var expressions = new com.google.gson.JsonArray();
-                for (String expression : state.expressions) {
+                for (String expression : state.expressions()) {
                     expressions.add(expression);
                 }
                 obj.add("expressions", expressions);
                 root.add(entry.getKey().toString(), obj);
             }
-            Files.writeString(path, new GsonBuilder().setPrettyPrinting().create().toJson(root), StandardCharsets.UTF_8);
+            Path written = path.resolveSibling(path.getFileName() + ".tmp");
+            Files.writeString(written, new GsonBuilder().setPrettyPrinting().create().toJson(root), StandardCharsets.UTF_8);
+            Files.move(written, path, StandardCopyOption.REPLACE_EXISTING);
+            statesWritten = statesMissed ? lookOfTheStateFile() : null;
         } catch (Exception e) {
-            getLogger().warning("Failed to save persisted OpenYSM player states: " + e.getMessage());
+            statesChanged.set(true); // tried again two seconds later
+            long now = System.currentTimeMillis();
+            if (now - lastSaveFailureLog > 60_000L) {
+                lastSaveFailureLog = now;
+                getLogger().warning("Failed to save persisted OpenYSM player states: " + e);
+            }
+        }
+    }
+
+    private boolean statesAreBroughtBack() {
+        return statesMissed && Files.exists(playerStatePath()) && !lookOfTheStateFile().equals(statesWritten);
+    }
+
+    private boolean statesAreStillComing() {
+        try {
+            long age = System.currentTimeMillis() - Files.getLastModifiedTime(playerStatePath()).toMillis();
+            return age >= 0L && age < STATES_SETTLED_MILLIS;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private Object lookOfTheStateFile() {
+        try {
+            var now = Files.readAttributes(playerStatePath(), java.nio.file.attribute.BasicFileAttributes.class);
+            return Arrays.asList(now.size(), now.lastModifiedTime(), now.fileKey());
+        } catch (IOException e) {
+            return "";
         }
     }
 
@@ -1248,31 +1699,43 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         return getDataFolder().toPath().resolve("player-states.json");
     }
 
-    private static void trimExpressions(PersistedPlayerState state) {
-        while (state.expressions.size() > 128) {
-            state.expressions.remove(0);
+    /** Flying, level, food and health of a player, as the clients of the others need them for animations. */
+    private record Numbers(boolean flying, int level, int food, int health, int maxHealth) {
+    }
+
+    /** @param runsLeft so often the same numbers are not sent again */
+    private record Told(Numbers numbers, int runsLeft) {
+    }
+
+    /** Tells those who see the player, and the player, when one of the numbers is not what they were told last. */
+    private void tellChangedNumbers(Player source) {
+        Numbers numbers = numbersOf(source);
+        Told told = toldNumbers.get(source.getUniqueId());
+        if (told != null && told.numbers.equals(numbers) && told.runsLeft > 0) {
+            toldNumbers.replace(source.getUniqueId(), told, new Told(numbers, told.runsLeft - 1));
+            return;
+        }
+        toldNumbers.put(source.getUniqueId(), new Told(numbers, quietRuns));
+        sendToViewers(source, wrap(buildPlayerState(source, false)));
+    }
+
+    /** A client that puts a model on the player starts with all numbers at 0. */
+    private void tellNumbersAgain(Player source) {
+        toldNumbers.remove(source.getUniqueId());
+    }
+
+    /** For a client that lost what it was told; seldom, because nothing is known that would need it. */
+    private void repeatModel(Player source) {
+        ModelState state = playerModels.get(source.getUniqueId());
+        if (state != null) {
+            sendToViewers(source, wrap(buildSetModelPacketWithoutAnimation(source.getEntityId(), state.modelId(), state.textureId())));
         }
     }
 
-    private void broadcastAllPlayerStates(boolean fullSync) {
-        for (Player source : Bukkit.getOnlinePlayers()) {
-            byte[] payload = wrap(buildPlayerState(source, fullSync));
-            broadcast(source, payload, true);
-        }
-    }
-
-    private void broadcastAllModelStates() {
-        for (Player source : Bukkit.getOnlinePlayers()) {
-            ModelState state = playerModels.get(source.getUniqueId());
-            if (state != null) {
-                broadcast(source, wrap(buildSetModelPacketWithoutAnimation(source.getEntityId(), state.modelId(), state.textureId())), true);
-            }
-        }
-    }
-
-    private void sendAllPlayerStatesTo(Player target, boolean fullSync) {
-        for (Player source : Bukkit.getOnlinePlayers()) {
-            send(target, wrap(buildPlayerState(source, fullSync)));
+    private void sendToViewers(Player source, byte[] payload) {
+        send(source, payload);
+        for (Player viewer : source.getTrackedBy()) {
+            send(viewer, payload);
         }
     }
 
@@ -1284,6 +1747,10 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         }
     }
 
+    private Numbers numbersOf(Player player) {
+        return new Numbers(player.isFlying(), player.getLevel(), player.getFoodLevel(), (int) Math.ceil(player.getHealth()), (int) Math.ceil(maxHealth(player)));
+    }
+
     private byte[] buildPlayerState(Player player, boolean fullSync) {
         int flags = 2 | 8 | 16 | 32 | 64;
         if (fullSync) {
@@ -1293,11 +1760,12 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         out.write(S2C_PLAYER_STATE);
         writeVarInt(out, player.getEntityId());
         writeShort(out, flags);
-        out.write(player.isFlying() ? 1 : 0);
-        writeVarInt(out, player.getLevel());
-        writeVarInt(out, player.getFoodLevel());
-        writeVarInt(out, (int) Math.ceil(player.getHealth()));
-        writeVarInt(out, (int) Math.ceil(maxHealth(player)));
+        Numbers numbers = numbersOf(player);
+        out.write(numbers.flying() ? 1 : 0);
+        writeVarInt(out, numbers.level());
+        writeVarInt(out, numbers.food());
+        writeVarInt(out, numbers.health());
+        writeVarInt(out, numbers.maxHealth());
         return out.toByteArray();
     }
 
@@ -1418,26 +1886,54 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         }, null);
     }
 
-    private void reloadAnimationCatalog() {
-        Map<String, AnimationCatalog> loadedAnimations = new HashMap<>();
-        List<PackEntry> loadedPacks = new ArrayList<>();
-        Path ysmConfig = Path.of("config", "yes_steve_model");
-        loadAnimationCatalog(ysmConfig.resolve("built"), loadedAnimations, loadedPacks);
-        loadAnimationCatalog(ysmConfig.resolve("custom"), loadedAnimations, loadedPacks);
-        loadAnimationCatalog(ysmConfig.resolve("auth"), loadedAnimations, loadedPacks);
-        animations = Map.copyOf(loadedAnimations);
-        modelPacks = List.copyOf(loadedPacks);
-        getLogger().info("Loaded " + animations.size() + " OpenYSM animation catalogs");
-    }
-
     // ------------------------------------------------------------------ used by ModelUploadService
 
     void sendInner(Player player, byte[] inner) {
         send(player, wrap(inner));
     }
 
-    RawYsmModel readModel(Path path) throws Exception {
-        return readRawModel(path);
+    byte[] serverKey() {
+        return serverKey;
+    }
+
+    ModelSimilarityIndex similarityIndex() {
+        return similarityIndex;
+    }
+
+    /**
+     * Where a public model shows up in the model screen, as players see it: its folder (the pack's display
+     * name when the folder has a ysm-pack.json) and the model's own name. Never a server path.
+     */
+    String uiLocation(ModelSimilarityIndex.Fingerprint model) {
+        String id = model.modelId();
+        int slash = id.lastIndexOf('/');
+        if (slash <= 0) {
+            return "「" + model.displayName() + "」";
+        }
+        String folder = id.substring(0, slash);
+        List<String> parts = new ArrayList<>();
+        String prefix = "";
+        for (String segment : folder.split("/")) {
+            prefix = prefix + segment + "/";
+            parts.add(packDisplayName(prefix, segment));
+        }
+        return "「" + String.join(" › ", parts) + " › " + model.displayName() + "」";
+    }
+
+    private String packDisplayName(String packPath, String fallback) {
+        for (PackEntry pack : modelPacks) {
+            if (pack.path().equals(packPath)) {
+                // Same rule as the client's ModelMetadataPresenter.getLocalizedString(pack, "name", pack.getName()),
+                // for a zh_cn client: the locale's "name" key, else en_us's, else the raw name.
+                Map<String, String> strings = pack.lang().get("zh_cn");
+                if (strings == null) {
+                    strings = pack.lang().get("en_us");
+                }
+                String name = strings == null ? pack.name() : strings.getOrDefault("name", pack.name());
+                return name == null || name.isBlank() ? fallback : name;
+            }
+        }
+        return fallback;
     }
 
     /** The id of an indexed model whose content has this sha256, or null. */
@@ -1475,10 +1971,38 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
             try {
                 reloadModelsAndCaches();
             } catch (Exception e) {
-                getLogger().warning("OpenYSM queued model reload failed: " + e.getMessage());
+                if (!closing) { // stopped in the middle, as it has to be
+                    getLogger().warning("OpenYSM queued model reload failed: " + e.getMessage());
+                }
             }
-            Bukkit.getGlobalRegionScheduler().run(this, task -> callbacks.forEach(Runnable::run));
+            runGlobally(() -> callbacks.forEach(Runnable::run));
         });
+    }
+
+    /** As {@link #queueModelReload(Runnable)}, for a model file that has moved. If the server stops before the reload is through, {@link #onDisable} does the renaming. */
+    void queueModelReload(String oldModelId, String newModelId, Runnable after) {
+        MovedModel move = new MovedModel(oldModelId, newModelId);
+        synchronized (movedModels) {
+            movedModels.add(move);
+        }
+        queueModelReload(() -> {
+            renameWornModel(oldModelId, newModelId);
+            synchronized (movedModels) {
+                movedModels.removeIf(one -> one == move); // only this one: the same model may have moved again
+            }
+            after.run();
+        });
+    }
+
+    /** On the global region thread. While the plugin is being switched off there is no such thread any more, and nothing left to say to anybody. */
+    private void runGlobally(Runnable run) {
+        try {
+            Bukkit.getGlobalRegionScheduler().run(this, task -> run.run());
+        } catch (org.bukkit.plugin.IllegalPluginAccessException e) {
+            if (isEnabled()) {
+                throw e;
+            }
+        }
     }
 
     /** After a model file moved, keeps players who wear it on the same model under its new id. */
@@ -1518,7 +2042,7 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         for (Player player : Bukkit.getOnlinePlayers()) {
             ModelState worn = playerModels.get(player.getUniqueId());
             if (worn != null && modelId.equals(worn.modelId())) {
-                player.getScheduler().run(this, task -> applyDefaultModel(player), null);
+                player.getScheduler().run(this, task -> applyDefaultModel(player, true), null);
             }
         }
         if (changed) {
@@ -1528,10 +2052,41 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
 
     private void reloadModelsAndCaches() {
         loadServerKey();
-        reloadAnimationCatalog();
-        generateServerCaches();
-        reloadServerModelIndex();
-        getLogger().info("Indexed " + animations.size() + " OpenYSM animation catalogs");
+        List<PackEntry> packs = new ArrayList<>();
+        for (String folder : List.of("built", "custom", "auth")) {
+            loadPackEntries(ysmRoot.resolve(folder), folder.equals("auth"), packs);
+        }
+        List<ModelLibrary.Model> loaded = models.reload(serverKey);
+        Map<String, ModelLibrary.AnimationCatalog> loadedAnimations = new HashMap<>();
+        Map<String, Set<String>> loadedNames = new HashMap<>();
+        Map<String, ServerModelEntry> byId = new HashMap<>();
+        List<ServerModelEntry> entries = new ArrayList<>();
+        for (ModelLibrary.Model model : loaded) {
+            ServerModelEntry entry = new ServerModelEntry(model.id(), model.hash1(), model.hash2(), model.sum(), model.id().equals("misc/1_alex") || model.id().equals("misc/2_steve"),
+                    model.kind() != ModelLibrary.Kind.PUBLIC, model.kind() == ModelLibrary.Kind.PENDING);
+            entries.add(entry);
+            byId.put(entry.modelId(), entry);
+            if (model.animations() != null) {
+                loadedAnimations.put(model.id(), model.animations());
+            }
+            if (!model.longTextureNames().isEmpty()) {
+                loadedNames.put(model.id(), model.longTextureNames());
+            }
+        }
+        modelPacks = List.copyOf(packs);
+        animations = Map.copyOf(loadedAnimations);
+        longTextureNames = Map.copyOf(loadedNames);
+        serverModels = List.copyOf(entries);
+        listed = new Listed(Map.copyOf(byId), models.gaps());
+        modelIndexHash = calculateModelIndexHash(serverModels);
+        similarityIndex.set(loaded.stream().map(ModelLibrary.Model::fingerprint).toList());
+    }
+
+    /** Once after each reading of the models that the start or an administrator asked for, not after every upload. */
+    private String problemOfTheDefaultModel() {
+        String model = defaultModelId;
+        Listed now = listed;
+        return rip.ysm.library.DefaultModel.problem(model, defaultTextureId, now.has(model), now.isMissingForNow(model), () -> models.texturesOf(model));
     }
 
     private boolean startModelReload(CommandSender sender, boolean resyncAfterReload) {
@@ -1543,292 +2098,36 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         }
         modelReloadExecutor.execute(() -> {
             try {
+                // Whoever joined while there was no list yet got none, and their client does not ask again.
+                boolean resync = resyncAfterReload || serverModels.isEmpty();
                 reloadModelsAndCaches();
-                if (resyncAfterReload) {
-                    Bukkit.getGlobalRegionScheduler().run(this, task -> {
+                String problem = problemOfTheDefaultModel();
+                if (problem != null) {
+                    getLogger().warning("config.yml: " + problem);
+                }
+                if (resync) {
+                    runGlobally(() -> {
                         resyncOnlinePlayers();
                         if (sender != null) {
                             sender.sendMessage("OpenYSM bridge reloaded. Online clients will resync changed models automatically.");
                         }
+                        if (problem != null && sender instanceof Player) { // the console sees the log
+                            sender.sendMessage("config.yml: " + problem);
+                        }
                     });
                 }
             } catch (Exception e) {
-                getLogger().warning("OpenYSM bridge model reload failed: " + e.getMessage());
+                if (!closing) {
+                    getLogger().warning("OpenYSM bridge model reload failed: " + e.getMessage());
+                }
                 if (sender != null) {
-                    Bukkit.getGlobalRegionScheduler().run(this, task -> sender.sendMessage("OpenYSM bridge reload failed: " + e.getMessage()));
+                    runGlobally(() -> sender.sendMessage("OpenYSM bridge reload failed: " + e.getMessage()));
                 }
             } finally {
                 modelReloadRunning.set(false);
             }
         });
         return true;
-    }
-
-    private void generateServerCaches() {
-        Path cacheDir = Path.of("config", "yes_steve_model", "cache", "server");
-        Properties manifest = loadServerCacheManifest();
-        try {
-            Files.createDirectories(cacheDir);
-        } catch (IOException e) {
-            getLogger().warning("Failed to create YSM server cache directory: " + e.getMessage());
-            return;
-        }
-        int generated = 0;
-        generated += generateServerCaches(Path.of("config", "yes_steve_model", "built"), cacheDir, manifest);
-        generated += generateServerCaches(Path.of("config", "yes_steve_model", "custom"), cacheDir, manifest);
-        generated += generateServerCaches(Path.of("config", "yes_steve_model", "auth"), cacheDir, manifest);
-        generated += generateServerCaches(ModelUploadService.REVIEW_DIR, cacheDir, manifest);
-        saveServerCacheManifest(manifest);
-        if (generated > 0) {
-            getLogger().info("Generated/updated " + generated + " OpenYSM server cache files");
-        }
-    }
-
-    private int generateServerCaches(Path baseDir, Path cacheDir, Properties manifest) {
-        if (!Files.isDirectory(baseDir)) {
-            return 0;
-        }
-        int[] count = {0};
-        try (Stream<Path> stream = Files.walk(baseDir)) {
-            stream.filter(this::isModelSource).sorted(Comparator.comparing(path -> baseDir.relativize(path).toString().replace('\\', '/'))).forEach(path -> {
-                try {
-                    String key = sourceManifestKey(baseDir, path);
-                    long[] cachedHashes = getManifestHashes(manifest, key, path);
-                    if (cachedHashes != null) {
-                        Path cacheFile = cacheDir.resolve(String.format("%016x%016x", cachedHashes[0], cachedHashes[1]));
-                        if (Files.isRegularFile(cacheFile)) {
-                            byte[] existing = Files.readAllBytes(cacheFile);
-                            if (YsmCrypt.verifyServerCache(existing, cachedHashes[0], cachedHashes[1])) {
-                                return;
-                            }
-                        }
-                    }
-                    RawYsmModel raw = readRawModel(path);
-                    if (raw == null || raw.properties == null || raw.properties.sha256 == null || raw.properties.sha256.isEmpty()) {
-                        return;
-                    }
-                    long[] hashes = YsmCrypt.calculateModelHashes(raw.properties.sha256, serverKey);
-                    String cacheName = String.format("%016x%016x", hashes[0], hashes[1]);
-                    Path cacheFile = cacheDir.resolve(cacheName);
-                    if (Files.isRegularFile(cacheFile)) {
-                        byte[] existing = Files.readAllBytes(cacheFile);
-                        if (YsmCrypt.verifyServerCache(existing, hashes[0], hashes[1])) {
-                            return;
-                        }
-                    }
-                    byte[] encryptedCache;
-                    try (YSMByteBuf serialized = YSMBinarySerializer.serialize(raw, 32, true)) {
-                        io.netty.buffer.ByteBuf buf = serialized.getRawBuf();
-                        if (buf.hasArray()) {
-                            encryptedCache = YsmCrypt.encryptServerCache(buf.array(), buf.arrayOffset() + buf.readerIndex(), buf.readableBytes(), serverKey, hashes[0], hashes[1]);
-                        } else {
-                            encryptedCache = YsmCrypt.encryptServerCache(serialized.toArray(), serverKey, hashes[0], hashes[1]);
-                        }
-                    }
-                    Files.write(cacheFile, encryptedCache);
-                    rememberSourceHashes(manifest, key, path, hashes[0], hashes[1]);
-                    count[0]++;
-                } catch (Exception e) {
-                    getLogger().warning("Failed to generate YSM cache for " + path + ": " + e.getMessage());
-                }
-            });
-        } catch (IOException e) {
-            getLogger().warning("Failed to scan YSM models in " + baseDir + ": " + e.getMessage());
-        }
-        return count[0];
-    }
-
-    private boolean isModelSource(Path path) {
-        String name = path.getFileName().toString();
-        if (name.equals("ysm.json")) {
-            return true;
-        }
-        return Files.isRegularFile(path) && name.endsWith(".ysm");
-    }
-
-    private RawYsmModel readRawModel(Path path) throws Exception {
-        if (path.getFileName().toString().equals("ysm.json")) {
-            try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(path.getParent())) {
-                return deserializer.deserialize();
-            }
-        }
-        byte[] raw = Files.readAllBytes(path);
-        int ysmCryptoVersion = ysmCryptoVersion(raw);
-        if (ysmCryptoVersion == 1 || ysmCryptoVersion == 2) {
-            try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(readLegacyYsmFiles(raw, ysmCryptoVersion))) {
-                return deserializer.deserialize();
-            }
-        }
-        if (ysmCryptoVersion == 3) {
-            byte[] decrypted = YsmCrypt.decryptYsmFile(raw);
-            try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(decrypted)) {
-                RawYsmModel model = deserializer.deserializeKeepOpen();
-                deserializer.parseYSMFooter(model);
-                return model;
-            }
-        }
-        try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(readZipFiles(raw))) {
-            return deserializer.deserialize();
-        }
-    }
-
-    private int ysmCryptoVersion(byte[] data) {
-        if (data.length >= 8 && data[0] == (byte) 0xEF && data[1] == (byte) 0xBB && data[2] == (byte) 0xBF
-                && data[3] == 0x59 && data[4] == 0x53 && data[5] == 0x47 && data[6] == 0x50) {
-            return 3;
-        }
-        if (data.length >= 8 && data[0] == 0x59 && data[1] == 0x53 && data[2] == 0x47 && data[3] == 0x50) {
-            int version = readBigEndianInt(data, 4);
-            if (version == 1 || version == 2) {
-                return version;
-            }
-        }
-        return -1;
-    }
-
-    private Map<String, byte[]> readLegacyYsmFiles(byte[] data, int version) throws Exception {
-        if (data.length < 24) {
-            return Map.of();
-        }
-        byte[] expectedMd5 = Arrays.copyOfRange(data, 8, 24);
-        byte[] payload = Arrays.copyOfRange(data, 24, data.length);
-        if (!Arrays.equals(expectedMd5, MessageDigest.getInstance("MD5").digest(payload))) {
-            return Map.of();
-        }
-        Map<String, byte[]> files = new HashMap<>();
-        int[] offset = {0};
-        while (offset[0] < payload.length) {
-            LegacyFile file = version == 1 ? readLegacyFileV1(payload, offset) : readLegacyFileV2(payload, offset);
-            files.put(file.name().replace('\\', '/'), file.data());
-        }
-        return files;
-    }
-
-    private LegacyFile readLegacyFileV1(byte[] payload, int[] offset) throws Exception {
-        String name = readLegacyString(payload, offset);
-        int size = readLegacyInt(payload, offset);
-        byte[] key = readLegacyBytes(payload, offset, 16);
-        byte[] iv = readLegacyBytes(payload, offset, 16);
-        byte[] encrypted = readLegacyBytes(payload, offset, size);
-        return new LegacyFile(name, inflate(aesDecrypt(new SecretKeySpec(key, "AES"), new IvParameterSpec(iv), encrypted)));
-    }
-
-    private LegacyFile readLegacyFileV2(byte[] payload, int[] offset) throws Exception {
-        String name = new String(Base64.getDecoder().decode(readLegacyBytes(payload, offset, readLegacyInt(payload, offset))), StandardCharsets.UTF_8);
-        int fileSize = readLegacyInt(payload, offset);
-        int keySize = readLegacyInt(payload, offset);
-        byte[] encryptedKey = readLegacyBytes(payload, offset, keySize);
-        byte[] iv = readLegacyBytes(payload, offset, 16);
-        byte[] encrypted = readLegacyBytes(payload, offset, fileSize);
-        byte[] md5 = MessageDigest.getInstance("MD5").digest(encrypted);
-        Random random = new Random(toLong(md5));
-        byte[] keyFromMd5 = new byte[16];
-        random.nextBytes(keyFromMd5);
-        byte[] key = aesDecrypt(new SecretKeySpec(keyFromMd5, "AES"), new IvParameterSpec(iv), encryptedKey);
-        return new LegacyFile(name, inflate(aesDecrypt(new SecretKeySpec(key, "AES"), new IvParameterSpec(iv), encrypted)));
-    }
-
-    private byte[] aesDecrypt(SecretKey key, IvParameterSpec iv, byte[] encrypted) throws GeneralSecurityException {
-        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
-        cipher.init(Cipher.DECRYPT_MODE, key, iv);
-        return cipher.doFinal(encrypted);
-    }
-
-    private byte[] inflate(byte[] input) throws DataFormatException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buffer = new byte[1024];
-        Inflater inflater = new Inflater();
-        inflater.setInput(input);
-        while (!inflater.finished()) {
-            int read = inflater.inflate(buffer);
-            if (read == 0 && inflater.needsInput()) {
-                break;
-            }
-            out.write(buffer, 0, read);
-        }
-        inflater.end();
-        return out.toByteArray();
-    }
-
-    private String readLegacyString(byte[] payload, int[] offset) {
-        return new String(readLegacyBytes(payload, offset, readLegacyInt(payload, offset)), StandardCharsets.UTF_8);
-    }
-
-    private byte[] readLegacyBytes(byte[] payload, int[] offset, int length) {
-        byte[] bytes = Arrays.copyOfRange(payload, offset[0], offset[0] + length);
-        offset[0] += length;
-        return bytes;
-    }
-
-    private int readLegacyInt(byte[] payload, int[] offset) {
-        int value = readBigEndianInt(payload, offset[0]);
-        offset[0] += 4;
-        return value;
-    }
-
-    private int readBigEndianInt(byte[] data, int offset) {
-        return ((data[offset] & 0xFF) << 24) | ((data[offset + 1] & 0xFF) << 16) | ((data[offset + 2] & 0xFF) << 8) | (data[offset + 3] & 0xFF);
-    }
-
-    private long toLong(byte[] bytes) {
-        long value = 0L;
-        for (byte b : bytes) {
-            value = (value << 8) + (b & 0xFFL);
-        }
-        return value;
-    }
-
-    private Map<String, byte[]> readZipFiles(byte[] raw) throws IOException {
-        Map<String, byte[]> files = new HashMap<>();
-        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(raw))) {
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                if (!entry.isDirectory()) {
-                    files.put(entry.getName().replace('\\', '/'), zip.readAllBytes());
-                }
-                zip.closeEntry();
-            }
-        }
-        return files;
-    }
-
-    private void reloadServerModelIndex() {
-        loadServerKey();
-        List<ServerModelEntry> loadedModels = new ArrayList<>();
-        Map<String, ServerModelEntry> loadedModelById = new HashMap<>();
-        List<ModelIdEntry> modelIds = new ArrayList<>();
-        modelIds.addAll(loadModelIds(Path.of("config", "yes_steve_model", "built"), false));
-        modelIds.addAll(loadModelIds(Path.of("config", "yes_steve_model", "custom"), false));
-        modelIds.addAll(loadModelIds(Path.of("config", "yes_steve_model", "auth"), true));
-        // Uploads waiting for review: ids are "待审核/<file>.ysm", visible to reviewers only.
-        List<ModelIdEntry> pendingIds = loadModelIds(ModelUploadService.REVIEW_DIR, true);
-        Set<String> pendingIdSet = new java.util.HashSet<>();
-        for (ModelIdEntry pendingId : pendingIds) {
-            if (pendingId.id().startsWith(ModelUploadService.PENDING_FOLDER + "/")) {
-                modelIds.add(pendingId);
-                pendingIdSet.add(pendingId.id());
-            }
-        }
-        int missing = 0;
-        for (ModelIdEntry modelId : modelIds) {
-            if (!modelId.hasCache()) {
-                missing++;
-                continue;
-            }
-            long hash1 = modelId.hash1();
-            long hash2 = modelId.hash2();
-            ServerModelEntry entry = new ServerModelEntry(modelId.id(), hash1, hash2, modelId.id().equals("misc/1_alex") || modelId.id().equals("misc/2_steve"), modelId.auth(),
-                    pendingIdSet.contains(modelId.id()));
-            loadedModels.add(entry);
-            loadedModelById.put(entry.modelId(), entry);
-        }
-        if (missing > 0) {
-            getLogger().warning("Found " + missing + " model definitions without usable server cache hashes. Those models will be hidden until cache generation succeeds.");
-        }
-        serverModels = List.copyOf(loadedModels);
-        serverModelById = Map.copyOf(loadedModelById);
-        modelIndexHash = calculateModelIndexHash(serverModels);
-        getLogger().info("Indexed " + serverModels.size() + " OpenYSM server model cache entries");
     }
 
     private long calculateModelIndexHash(List<ServerModelEntry> entries) {
@@ -1852,140 +2151,55 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
     }
 
     private void loadServerKey() {
-        Path index = Path.of("config", "yes_steve_model", "cache", "server_index");
-        try {
-            JsonObject json = JsonParser.parseString(Files.readString(index, StandardCharsets.UTF_8)).getAsJsonObject();
-            byte[] key = Base64.getDecoder().decode(json.get("server_key").getAsString());
-            if (key.length == 56) {
-                serverKey = key;
-                return;
-            }
-        } catch (Exception e) {
-            getLogger().warning("Failed to read YSM server key, generating a stable replacement: " + e.getMessage());
-        }
-        try {
-            byte[] key = new byte[56];
-            new SecureRandom().nextBytes(key);
-            JsonObject json = new JsonObject();
-            json.addProperty("server_key", Base64.getEncoder().encodeToString(key));
-            Files.createDirectories(index.getParent());
-            Files.writeString(index, new GsonBuilder().setPrettyPrinting().create().toJson(json), StandardCharsets.UTF_8);
-            serverKey = key;
-        } catch (Exception e) {
-            getLogger().warning("Failed to write generated YSM server key: " + e.getMessage());
-        }
-    }
-
-    private Properties loadServerCacheManifest() {
-        Properties properties = new Properties();
-        Path path = Path.of("config", "yes_steve_model", "cache", "server_manifest.properties");
-        if (!Files.isRegularFile(path)) {
-            return properties;
-        }
-        try (var reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
-            properties.load(reader);
-        } catch (Exception e) {
-            getLogger().warning("Failed to read YSM server cache manifest: " + e.getMessage());
-        }
-        return properties;
-    }
-
-    private void saveServerCacheManifest(Properties properties) {
-        Path path = Path.of("config", "yes_steve_model", "cache", "server_manifest.properties");
-        try {
-            Files.createDirectories(path.getParent());
-            try (var writer = Files.newBufferedWriter(path, StandardCharsets.UTF_8)) {
-                properties.store(writer, "OpenYSM server cache manifest");
-            }
-        } catch (Exception e) {
-            getLogger().warning("Failed to save YSM server cache manifest: " + e.getMessage());
-        }
-    }
-
-    private static String sourceManifestKey(Path baseDir, Path path) {
-        String root = baseDir.getFileName() == null ? "models" : baseDir.getFileName().toString();
-        return root + "/" + baseDir.relativize(path).toString().replace('\\', '/');
-    }
-
-    private static long[] getManifestHashes(Properties properties, String key, Path path) {
-        try {
-            String prefix = key + ".";
-            String size = properties.getProperty(prefix + "size");
-            String modified = properties.getProperty(prefix + "modified");
-            String hash1 = properties.getProperty(prefix + "hash1");
-            String hash2 = properties.getProperty(prefix + "hash2");
-            if (size == null || modified == null || hash1 == null || hash2 == null) {
-                return null;
-            }
-            if (Long.parseLong(size) != Files.size(path) || Long.parseLong(modified) != Files.getLastModifiedTime(path).toMillis()) {
-                return null;
-            }
-            return new long[]{Long.parseUnsignedLong(hash1, 16), Long.parseUnsignedLong(hash2, 16)};
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    private static void rememberSourceHashes(Properties properties, String key, Path path, long hash1, long hash2) throws IOException {
-        String prefix = key + ".";
-        properties.setProperty(prefix + "size", Long.toString(Files.size(path)));
-        properties.setProperty(prefix + "modified", Long.toString(Files.getLastModifiedTime(path).toMillis()));
-        properties.setProperty(prefix + "hash1", Long.toUnsignedString(hash1, 16));
-        properties.setProperty(prefix + "hash2", Long.toUnsignedString(hash2, 16));
-    }
-
-    private List<ModelIdEntry> loadModelIds(Path baseDir, boolean auth) {
-        List<ModelIdEntry> ids = new ArrayList<>();
-        if (!Files.isDirectory(baseDir)) {
-            return ids;
-        }
-        Properties manifest = loadServerCacheManifest();
-        try (var stream = Files.walk(baseDir)) {
-            stream.filter(path -> path.getFileName().toString().equals("ysm.json") || path.getFileName().toString().endsWith(".ysm"))
-                    .sorted(Comparator.comparing(path -> baseDir.relativize(path).toString().replace('\\', '/')))
-                    .forEach(path -> {
-                        String rel = baseDir.relativize(path).toString().replace('\\', '/');
-                        String id = path.getFileName().toString().equals("ysm.json") ? rel.substring(0, Math.max(0, rel.length() - "ysm.json".length() - 1)) : rel;
-                        try {
-                            String key = sourceManifestKey(baseDir, path);
-                            long[] manifestHashes = getManifestHashes(manifest, key, path);
-                            if (manifestHashes != null) {
-                                Path cacheFile = Path.of("config", "yes_steve_model", "cache", "server", String.format("%016x%016x", manifestHashes[0], manifestHashes[1]));
-                                if (Files.isRegularFile(cacheFile)) {
-                                    ids.add(new ModelIdEntry(id, auth, manifestHashes[0], manifestHashes[1], true));
-                                    return;
-                                }
-                            }
-                            RawYsmModel raw = readRawModel(path);
-                            if (raw == null || raw.properties == null || raw.properties.sha256 == null || raw.properties.sha256.isEmpty()) {
-                                ids.add(new ModelIdEntry(id, auth, 0L, 0L, false));
-                                return;
-                            }
-                            long[] hashes = YsmCrypt.calculateModelHashes(raw.properties.sha256, serverKey);
-                            Path cacheFile = Path.of("config", "yes_steve_model", "cache", "server", String.format("%016x%016x", hashes[0], hashes[1]));
-                            rememberSourceHashes(manifest, key, path, hashes[0], hashes[1]);
-                            ids.add(new ModelIdEntry(id, auth, hashes[0], hashes[1], Files.isRegularFile(cacheFile)));
-                        } catch (Exception e) {
-                            getLogger().warning("Failed to index YSM model " + path + ": " + e.getMessage());
-                            ids.add(new ModelIdEntry(id, auth, 0L, 0L, false));
-                        }
-                    });
-        } catch (IOException e) {
-            getLogger().warning("Failed to index YSM model ids in " + baseDir + ": " + e.getMessage());
-        }
-        saveServerCacheManifest(manifest);
-        return ids;
+        serverKey = ServerKey.load(ysmRoot.resolve("cache").resolve("server_index"), hasServerKey ? serverKey : null, getLogger());
+        hasServerKey = true;
     }
 
     private List<ServerModelEntry> allowedModels(Player player) {
         return serverModels.stream().filter(model -> canUseModel(player, model.modelId())).toList();
     }
 
+    /**
+     * The models of the last reload, and what was wrong with it. Whoever asks for both must look at the same one: in between, a model
+     * that comes back would be neither in the list nor missing, and would be forgotten.
+     */
+    private record Listed(Map<String, ServerModelEntry> byId, ModelLibrary.Gaps gaps) {
+        /** True as well while the list is empty (it is not read yet, or the folders cannot be read), and for the model that is part of the mod. */
+        boolean has(String modelId) {
+            return byId.isEmpty() || byId.containsKey(modelId) || modelId.equals("default");
+        }
+
+        boolean isMissingForNow(String modelId) {
+            return !byId.containsKey(modelId) && gaps.isMissingForNow(modelId);
+        }
+    }
+
+    private boolean isOnServer(String modelId) {
+        return listed.has(modelId);
+    }
+
+    private boolean mayWear(Player player, String modelId, String textureId) {
+        return mayWear(listed, player, modelId, textureId);
+    }
+
+    private boolean mayWear(Listed now, Player player, String modelId, String textureId) {
+        return isUsableModelName(now, modelId, textureId) && canUseModel(now, player, modelId);
+    }
+
+    private boolean isUsableModelName(Listed now, String modelId, String textureId) {
+        return (modelId.length() <= ModelSwitchPacer.MAX_NAME_LENGTH || now.byId().containsKey(modelId))
+                && (textureId.length() <= ModelSwitchPacer.MAX_NAME_LENGTH || longTextureNames.getOrDefault(modelId, Set.of()).contains(textureId));
+    }
+
     private boolean canUseModel(Player player, String modelId) {
+        return canUseModel(listed, player, modelId);
+    }
+
+    private boolean canUseModel(Listed now, Player player, String modelId) {
         if (player.isOp() || player.hasPermission("openysm.*")) {
             return true;
         }
-        ServerModelEntry model = serverModelById.get(modelId);
+        ServerModelEntry model = now.byId().get(modelId);
         if (model == null) {
             return allowLocalModels || player.hasPermission("openysm.localmodel");
         }
@@ -1995,22 +2209,17 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         if (!model.auth()) {
             return true;
         }
-        String modelNode = permissionNode(modelId);
-        String folderNode = authFolderPermissionNode(modelId);
-        return player.hasPermission("openysm.auth.*")
-                || player.hasPermission("openysm.auth." + modelNode)
-                || player.hasPermission("openysm.auth.folder." + folderNode)
-                || player.hasPermission("openysm.auth.folder." + folderNode + ".*")
-                || isPlayerAuthFolder(player, modelId);
+        return isPlayerAuthFolder(player, modelId) || authNodes(now).allow(modelId, player::hasPermission, getLogger()::warning);
     }
 
-    private static String permissionNode(String modelId) {
-        return modelId.toLowerCase().replaceAll("[^a-z0-9_.-]", "_");
-    }
-
-    private static String authFolderPermissionNode(String modelId) {
-        int slash = modelId.indexOf('/');
-        return permissionNode(slash >= 0 ? modelId.substring(0, slash) : modelId);
+    private AuthNodes authNodes(Listed now) {
+        AuthNodes nodes = authNodes;
+        if (!nodes.isFor(now)) {
+            nodes = new AuthNodes(now, now.byId().values().stream().filter(model -> model.auth() && !model.pending())
+                    .map(ServerModelEntry::modelId).toList(), now.gaps().missingPrivate(), now.gaps().privateComplete(), unclearPermissions);
+            authNodes = nodes;
+        }
+        return nodes;
     }
 
     private static boolean isPlayerAuthFolder(Player player, String modelId) {
@@ -2022,101 +2231,47 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         return folder.equalsIgnoreCase(player.getName()) || folder.equalsIgnoreCase(player.getUniqueId().toString());
     }
 
-    private List<String> preferredCacheOrder(Path cacheDir) {
-        List<String> preferred = List.of(
-                "70898770b732f71971786d353d41d586", "a3edeb8a959bbb537620e79848d0caad", "cd95836b259b370e8126fb00d9cebd1e", "62227379580c8499840d0e48d4995f3d", "ec31d6b8416cea668d6eb72fa3ad3f4e",
-                "b8d17f61ad9377e9859fbe300fc7cd88", "3be1c9315974f3c61b28a6b10da1406e", "b688bcd5aa2a8abd4fe651c8d226d107", "6393463d2d7c955b6eca437f4abe47a0", "7013fa8c3c5fa7955ac251ac9136a7e2",
-                "95e3dcfcbeb757710216a9ce3fb0054e", "d933ac02bf5f85c70cc0b80279e2d930", "0eb7902d1c9d68cb8b8977eccc23c7a6", "a4b421f9cbba9480f99378077e991560", "20e1fdfa3d3b00213285b011d8a30a6f",
-                "81d3c004f43bee71e2fb95eb16ad720d", "21bc60ef20812ae3ad50753b46d4dd44", "4bc6e169d8e7a90e5b2066b0c5a657ac", "553fc8eb48a06324d5f4a3356c849f70", "5914ebb26021c97893d124cd8550d5f8",
-                "ffa520c1f2994787479c5177d42e35b4", "40e942c5a37bb6bae1293ac64af7e899", "6700eb002015d8eaddf40cae5bb9f3c1", "b1ae16af0abd206f132bd83b144530f9", "a5e01fa2ae8bd64e0660daaae1c88047",
-                "e0bf3432984236d9b2709e4da43f7828", "e7c960c451a27d2615a78d67badb5582"
-        );
-        if (!Files.isDirectory(cacheDir)) {
-            return List.of();
-        }
-        List<String> existing = new ArrayList<>();
-        try (var stream = Files.list(cacheDir)) {
-            List<String> names = stream.filter(Files::isRegularFile).map(path -> path.getFileName().toString()).toList();
-            for (String name : preferred) {
-                if (names.contains(name)) {
-                    existing.add(name);
-                }
+    private void loadPackEntries(Path baseDir, boolean auth, List<PackEntry> loadedPacks) {
+        ModelFolder.foldersIn(baseDir).forEach(path -> {
+            Path icon = path.resolve("ysm-pack.png");
+            Path json = path.resolve("ysm-pack.json");
+            if (!Files.isRegularFile(icon) && !Files.isRegularFile(json)) {
+                return;
             }
-            if (existing.size() != names.size()) {
-                names.stream().sorted().filter(name -> !existing.contains(name)).forEach(existing::add);
-            }
-        } catch (IOException e) {
-            getLogger().warning("Failed to index YSM server cache: " + e.getMessage());
-        }
-        return existing;
-    }
-
-    private void loadAnimationCatalog(Path baseDir, Map<String, AnimationCatalog> loadedAnimations, List<PackEntry> loadedPacks) {
-        if (!Files.isDirectory(baseDir)) {
-            return;
-        }
-        try (var stream = Files.walk(baseDir)) {
-            loadPackEntries(baseDir, loadedPacks);
-            stream.filter(this::isModelSource)
-                    .sorted(Comparator.comparing(path -> baseDir.relativize(path).toString().replace('\\', '/')))
-                    .forEach(path -> {
-                        String rel = baseDir.relativize(path).toString().replace('\\', '/');
-                        String id = path.getFileName().toString().equals("ysm.json") ? rel.substring(0, Math.max(0, rel.length() - "ysm.json".length() - 1)) : rel;
-                        try {
-                            loadAnimationCatalog(id, readRawModel(path), loadedAnimations);
-                        } catch (Exception e) {
-                            getLogger().warning("Failed to read YSM animation catalog " + path + ": " + e.getMessage());
-                        }
-                    });
-        } catch (IOException e) {
-            getLogger().warning("Failed to scan YSM models in " + baseDir + ": " + e.getMessage());
-        }
-    }
-
-    private void loadPackEntries(Path baseDir, List<PackEntry> loadedPacks) {
-        try (var stream = Files.walk(baseDir)) {
-            stream.filter(Files::isDirectory).filter(path -> !path.equals(baseDir)).forEach(path -> {
-                Path icon = path.resolve("ysm-pack.png");
-                Path json = path.resolve("ysm-pack.json");
-                if (!Files.isRegularFile(icon) && !Files.isRegularFile(json)) {
-                    return;
-                }
-                String packPath = baseDir.relativize(path).toString().replace('\\', '/') + "/";
-                byte[] iconData = null;
-                int width = 0;
-                int height = 0;
-                String name = "";
-                String description = "";
-                Map<String, Map<String, String>> lang = new HashMap<>();
-                try {
-                    if (Files.isRegularFile(json)) {
-                        JsonObject root = JsonParser.parseString(Files.readString(json, StandardCharsets.UTF_8)).getAsJsonObject();
-                        if (root.has("name")) name = root.get("name").getAsString();
-                        if (root.has("description")) description = root.get("description").getAsString();
-                        JsonObject langRoot = root.getAsJsonObject("lang");
-                        if (langRoot != null) {
-                            for (Map.Entry<String, JsonElement> langEntry : langRoot.entrySet()) {
-                                if (!langEntry.getValue().isJsonObject()) continue;
-                                Map<String, String> translations = new HashMap<>();
-                                for (Map.Entry<String, JsonElement> translation : langEntry.getValue().getAsJsonObject().entrySet()) {
-                                    translations.put(translation.getKey(), translation.getValue().getAsString());
-                                }
-                                lang.put(langEntry.getKey(), translations);
+            String packPath = baseDir.relativize(path).toString().replace('\\', '/') + "/";
+            byte[] iconData = null;
+            int width = 0;
+            int height = 0;
+            String name = "";
+            String description = "";
+            Map<String, Map<String, String>> lang = new HashMap<>();
+            try {
+                if (Files.isRegularFile(json)) {
+                    JsonObject root = JsonParser.parseString(Files.readString(json, StandardCharsets.UTF_8)).getAsJsonObject();
+                    if (root.has("name")) name = root.get("name").getAsString();
+                    if (root.has("description")) description = root.get("description").getAsString();
+                    JsonObject langRoot = root.getAsJsonObject("lang");
+                    if (langRoot != null) {
+                        for (Map.Entry<String, JsonElement> langEntry : langRoot.entrySet()) {
+                            if (!langEntry.getValue().isJsonObject()) continue;
+                            Map<String, String> translations = new HashMap<>();
+                            for (Map.Entry<String, JsonElement> translation : langEntry.getValue().getAsJsonObject().entrySet()) {
+                                translations.put(translation.getKey(), translation.getValue().getAsString());
                             }
+                            lang.put(langEntry.getKey(), translations);
                         }
                     }
-                    if (Files.isRegularFile(icon)) {
-                        iconData = Files.readAllBytes(icon);
-                        int[] size = pngSize(iconData);
-                        width = size[0];
-                        height = size[1];
-                    }
-                } catch (Exception ignored) {
                 }
-                loadedPacks.add(new PackEntry(packPath, iconData, width, height, name, description, lang));
-            });
-        } catch (IOException ignored) {
-        }
+                if (Files.isRegularFile(icon)) {
+                    iconData = Files.readAllBytes(icon);
+                    int[] size = pngSize(iconData);
+                    width = size[0];
+                    height = size[1];
+                }
+            } catch (Exception ignored) {
+            }
+            loadedPacks.add(new PackEntry(packPath, iconData, width, height, name, description, lang, auth));
+        });
     }
 
     private static int[] pngSize(byte[] data) {
@@ -2126,81 +2281,6 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         int width = ((data[16] & 0xFF) << 24) | ((data[17] & 0xFF) << 16) | ((data[18] & 0xFF) << 8) | (data[19] & 0xFF);
         int height = ((data[20] & 0xFF) << 24) | ((data[21] & 0xFF) << 16) | ((data[22] & 0xFF) << 8) | (data[23] & 0xFF);
         return new int[]{width, height};
-    }
-
-    private void loadAnimationCatalog(Path baseDir, Path ysmJson) {
-        try {
-            JsonObject root = JsonParser.parseString(Files.readString(ysmJson, StandardCharsets.UTF_8)).getAsJsonObject();
-            JsonObject properties = root.getAsJsonObject("properties");
-            if (properties == null) {
-                return;
-            }
-            String modelId = baseDir.relativize(ysmJson.getParent()).toString().replace('\\', '/');
-            AnimationCatalog catalog = new AnimationCatalog();
-            JsonObject extra = properties.getAsJsonObject("extra_animation");
-            if (extra != null) {
-                for (Map.Entry<String, JsonElement> entry : extra.entrySet()) {
-                    catalog.defaultAnimations.add(entry.getKey());
-                }
-            }
-            JsonElement classifyElement = properties.get("extra_animation_classify");
-            if (classifyElement != null && classifyElement.isJsonArray()) {
-                for (JsonElement element : classifyElement.getAsJsonArray()) {
-                    if (!element.isJsonObject()) {
-                        continue;
-                    }
-                    JsonObject object = element.getAsJsonObject();
-                    String key = object.has("key") ? object.get("key").getAsString() : object.has("id") ? object.get("id").getAsString() : null;
-                    JsonObject value = object.has("value") && object.get("value").isJsonObject() ? object.getAsJsonObject("value") : object.has("value_map") && object.get("value_map").isJsonObject() ? object.getAsJsonObject("value_map") : null;
-                    if (key != null && value != null) {
-                        List<String> keys = new ArrayList<>();
-                        for (Map.Entry<String, JsonElement> entry : value.entrySet()) {
-                            keys.add(entry.getKey());
-                        }
-                        catalog.classifiedAnimations.put(key, keys);
-                    }
-                }
-            }
-            Map<String, AnimationCatalog> copy = new HashMap<>(animations);
-            copy.put(modelId, catalog);
-            animations = Map.copyOf(copy);
-        } catch (Exception e) {
-            getLogger().warning("Failed to read YSM model " + ysmJson + ": " + e.getMessage());
-        }
-    }
-
-    private void loadAnimationCatalog(String modelId, RawYsmModel raw, Map<String, AnimationCatalog> loadedAnimations) {
-        if (raw == null || raw.properties == null) {
-            return;
-        }
-        AnimationCatalog catalog = new AnimationCatalog();
-        catalog.defaultAnimations.addAll(raw.properties.extraAnimations.keySet());
-        if (catalog.defaultAnimations.isEmpty() && raw.mainEntity != null) {
-            RawYsmModel.RawAnimationFile extraFile = raw.mainEntity.animationFiles.get("extra");
-            if (extraFile != null) {
-                catalog.defaultAnimations.addAll(extraFile.animations.keySet());
-            }
-        }
-        if (catalog.defaultAnimations.isEmpty() && raw.mainEntity != null) {
-            RawYsmModel.RawAnimationFile mainFile = raw.mainEntity.animationFiles.get("main");
-            if (mainFile != null) {
-                String[] preferred = {"jump", "sit", "sleep", "swing_hand", "swing_offhand", "use_mainhand", "use_offhand", "sneak", "swim", "death"};
-                for (String animationName : preferred) {
-                    if (mainFile.animations.containsKey(animationName)) {
-                        catalog.defaultAnimations.add(animationName);
-                    }
-                }
-            }
-        }
-        for (RawYsmModel.ExtraAnimationClassify classify : raw.properties.extraAnimationClassifies) {
-            if (classify.id == null || classify.id.isEmpty() || classify.extras == null || classify.extras.isEmpty()) {
-                continue;
-            }
-            catalog.classifiedAnimations.put(classify.id, new ArrayList<>(classify.extras.keySet()));
-        }
-        if (!catalog.defaultAnimations.isEmpty() || !catalog.classifiedAnimations.isEmpty()) {
-            loadedAnimations.put(modelId, catalog);
-        }
     }
 
     static byte[] wrap(byte[] inner) {
@@ -2263,14 +2343,14 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         return value;
     }
 
-    private static int readUnsignedByte(byte[] data, int[] offset) {
+    static int readUnsignedByte(byte[] data, int[] offset) {
         if (offset[0] >= data.length) {
             return -1;
         }
         return data[offset[0]++] & 0xFF;
     }
 
-    private static int readInt(byte[] data, int[] offset) {
+    static int readInt(byte[] data, int[] offset) {
         if (data.length - offset[0] < 4) {
             return 0;
         }
@@ -2282,7 +2362,7 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
         return value;
     }
 
-    private static float readFloat(byte[] data, int[] offset) {
+    static float readFloat(byte[] data, int[] offset) {
         return Float.intBitsToFloat(readInt(data, offset));
     }
 
@@ -2348,65 +2428,42 @@ public final class OpenYSMFoliaBridgePlugin extends JavaPlugin implements Plugin
     private record ModelState(String modelId, String textureId) {
     }
 
-    private record MolangValue(String key, float value) {
+    private record ServerModelEntry(String modelId, long hash1, long hash2, byte[] sum, boolean customSkin, boolean auth, boolean pending) {
     }
 
-    private record ModelIdEntry(String id, boolean auth, long hash1, long hash2, boolean hasCache) {
-    }
-
-    private record LegacyFile(String name, byte[] data) {
-    }
-
-    private static final class PersistedPlayerState {
-        private String modelId;
-        private String textureId;
-        private int modelHashId;
-        private final Map<String, Float> molangVars = new HashMap<>();
-        private final List<String> expressions = new ArrayList<>();
-    }
-
-    private record ServerModelEntry(String modelId, long hash1, long hash2, boolean customSkin, boolean auth, boolean pending) {
-    }
-
-    private record PackEntry(String path, byte[] iconData, int iconWidth, int iconHeight, String name, String description, Map<String, Map<String, String>> lang) {
+    private record PackEntry(String path, byte[] iconData, int iconWidth, int iconHeight, String name, String description, Map<String, Map<String, String>> lang, boolean auth) {
+        /** A folder of private models is nobody's business who gets none of them: its name and its cover say whose they are. */
+        boolean isFor(List<ServerModelEntry> allowed) {
+            return !auth || allowed.stream().anyMatch(model -> model.modelId().startsWith(path));
+        }
     }
 
     private static final class SyncSession {
         private final Random random = new Random();
         private final long startedAt = System.currentTimeMillis();
         private volatile long lastActivityAt = startedAt;
-        // Chunk sending (sync thread only, except the volatile counters read by the ack handler).
-        private java.util.ArrayDeque<String> outgoing;
+        private volatile ModelTransfers.Download download;
+        /** How much of a file is in each piece that is ready to go out. The steps of a download follow each other. */
+        private final java.util.Queue<Integer> pieceSizes = new java.util.concurrent.ConcurrentLinkedQueue<>();
         private volatile boolean ackMode;
-        private volatile boolean finished;
         private volatile long sentBytes;
         private volatile long ackedBytes;
-        private byte[] fileData;
-        private String fileName;
-        private int fileOffset;
-        private int chunkSize;
-        private long fileHash1;
-        private long fileHash2;
         private final byte[] clientKey = new byte[56];
+        /** Cache file names of the models in the index this session sent; the only ones it may request. */
+        private volatile Set<String> indexedFiles = Set.of();
         private byte[] key1;
         private byte[] clientNextKey;
         private int step;
+        private int unreadable;
 
         private SyncSession() {
             new Random(114514).nextBytes(clientKey);
         }
-    }
 
-    private static final class AnimationCatalog {
-        private final List<String> defaultAnimations = new ArrayList<>();
-        private final Map<String, List<String>> classifiedAnimations = new HashMap<>();
-
-        private String resolve(String category, int index) {
-            List<String> list = classifiedAnimations.get(category);
-            if (list == null || list.isEmpty()) {
-                list = defaultAnimations;
-            }
-            return index >= 0 && index < list.size() ? list.get(index) : null;
+        /** The client is busy with it: until its answers stay out for too long, and always while it gets models. */
+        private boolean isRunning(long now) {
+            ModelTransfers.Download running = download;
+            return running != null ? !running.ended() : step > 0 && now - lastActivityAt < SYNC_SESSION_STALE_MILLIS;
         }
     }
 }

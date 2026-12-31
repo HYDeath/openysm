@@ -2,6 +2,7 @@ package rip.ysm.gui;
 
 import com.elfmcys.yesstevemodel.client.entity.CustomPlayerEntity;
 import com.elfmcys.yesstevemodel.client.gui.ModelMetadataPresenter;
+import com.elfmcys.yesstevemodel.client.gui.ShowsModels;
 import com.elfmcys.yesstevemodel.client.gui.custom.AbstractConfig;
 import com.elfmcys.yesstevemodel.client.gui.custom.ExtraAnimationButtons;
 import com.elfmcys.yesstevemodel.client.gui.custom.configs.CheckboxConfig;
@@ -28,7 +29,7 @@ import rip.ysm.gui.molang.MolangOption;
 import java.util.ArrayList;
 import java.util.List;
 
-public class ModelSettingsScreen extends OptionScreen {
+public class ModelSettingsScreen extends OptionScreen implements ShowsModels {
 
     private final ModelAssembly modelAssembly;
 
@@ -60,6 +61,11 @@ public class ModelSettingsScreen extends OptionScreen {
         this.modelAssembly = modelAssembly;
         this.animatable = animatable;
         this.initialGroupId = initialGroupId;
+    }
+
+    @Override
+    public List<String> shownModels() {
+        return ShowsModels.ofPreview(this.animatable);
     }
 
     @Override
@@ -121,12 +127,6 @@ public class ModelSettingsScreen extends OptionScreen {
     public void onClose() {
         UiTrace.event("close " + getClass().getSimpleName());
         if (this.minecraft != null) rip.ysm.compat.mc.McClient.setScreen(this.minecraft, parentScreen);
-    }
-
-    @Override
-    protected void collectBlurRegions(List<int[]> out) {
-        super.collectBlurRegions(out);
-        out.add(new int[]{previewLeft, previewTop, previewRight - previewLeft, previewBottom - previewTop});
     }
 
     @Override
@@ -252,5 +252,4 @@ public class ModelSettingsScreen extends OptionScreen {
     private boolean isInPreview(double mouseX, double mouseY) {
         return mouseX >= previewLeft && mouseX < previewRight && mouseY >= previewTop && mouseY < previewBottom;
     }
-
 }

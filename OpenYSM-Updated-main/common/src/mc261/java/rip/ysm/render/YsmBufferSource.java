@@ -37,7 +37,7 @@ public final class YsmBufferSource implements BufferSourceAccessor {
     }
 
     /** Same signature as the 26.3 overload that splits translucent models between GPU and CPU; 26.1.2 has no GPU path. */
-    public boolean tryDeferSkin(PoseStack.Pose pose, GeoModel mesh, float[] boneParams, float[] stateBuffer, int renderPartMask, int packedLight, int packedOverlay, float r, float g, float b, float a, RenderType renderType, RenderType opaqueType, int textureIndex) {
+    public boolean tryDeferSkin(PoseStack.Pose pose, GeoModel mesh, float[] boneParams, float[] stateBuffer, com.elfmcys.yesstevemodel.geckolib3.geo.PoseCache poseCache, int renderPartMask, int packedLight, int packedOverlay, float r, float g, float b, float a, RenderType renderType, RenderType opaqueType, int textureIndex) {
         return false;
     }
 

@@ -2,6 +2,7 @@ package com.elfmcys.yesstevemodel.network.message;
 
 import com.elfmcys.yesstevemodel.capability.PlayerCapability;
 import com.elfmcys.yesstevemodel.client.ClientModelManager;
+import com.elfmcys.yesstevemodel.client.UnconfirmedModels;
 import com.elfmcys.yesstevemodel.event.EntityJoinCallbackEvent;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
@@ -10,7 +11,11 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import rip.ysm.api.network.PacketContext;
 
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -18,6 +23,9 @@ import java.util.concurrent.ConcurrentMap;
 public class S2CSetModelAndTexturePacket {
 
     private static final ConcurrentMap<UUID, S2CSetModelAndTexturePacket> CLIENT_MODEL_STATE_CACHE = new ConcurrentHashMap<>();
+
+    /** Those in it that come from the server before. */
+    private static final UnconfirmedModels UNCONFIRMED = new UnconfirmedModels();
 
     private final int entityId;
 
@@ -63,6 +71,7 @@ public class S2CSetModelAndTexturePacket {
 
         Optional<PlayerCapability> capability = PlayerCapability.get(entity);
         CLIENT_MODEL_STATE_CACHE.put(entity.getUUID(), other);
+        UNCONFIRMED.confirmed(entity.getUUID());
         // 诊断：FancyNpcs 的 NPC 是包级假 ServerPlayer，能走到这里就说明整条玩家渲染链路对它成立。
         // 没有这行日志就意味着模型包根本没到，或实体还没进客户端世界。
         if (Boolean.getBoolean("ysm.debug.npc")) {
@@ -92,6 +101,34 @@ public class S2CSetModelAndTexturePacket {
 
     public static void clearClientCache() {
         CLIENT_MODEL_STATE_CACHE.clear();
+        UNCONFIRMED.serverChanged(Set.of());
+    }
+
+    /** What is known stays, so that nobody is seen in the plain skin until the next server tells who wears what. */
+    public static void serverChanged() {
+        UNCONFIRMED.serverChanged(CLIENT_MODEL_STATE_CACHE.keySet());
+    }
+
+    /**
+     * Every second, once the server has sent its list of models: a player of whom it says nothing for a while wears no model here, whatever
+     * the server before said. The own player is left alone, the client itself names that model to the server.
+     */
+    @Environment(EnvType.CLIENT)
+    public static void dropUnconfirmed(Collection<? extends Player> players) {
+        if (UNCONFIRMED.isEmpty()) {
+            return;
+        }
+        Map<UUID, Player> others = new HashMap<>();
+        for (Player player : players) {
+            if (!player.isLocalPlayer()) {
+                others.put(player.getUUID(), player);
+            }
+        }
+        for (UUID uuid : UNCONFIRMED.overdue(others.keySet(), System.nanoTime())) {
+            S2CSetModelAndTexturePacket old = CLIENT_MODEL_STATE_CACHE.remove(uuid);
+            com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.info("[YSM] This server says nothing about the model of player {}; it was {} on the server before", uuid, old == null ? null : old.modelId);
+            PlayerCapability.get(others.get(uuid)).filter(cap -> old != null && old.modelId.equals(cap.getModelId())).ifPresent(PlayerCapability::resetModel);
+        }
     }
 
     @Environment(EnvType.CLIENT)

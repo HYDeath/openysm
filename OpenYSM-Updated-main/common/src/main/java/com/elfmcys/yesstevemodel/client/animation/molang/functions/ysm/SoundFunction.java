@@ -97,6 +97,9 @@ public class SoundFunction {
                 if (audioPlayerManager == null) {
                     return false;
                 }
+                if (context.takeSteps(1) == 0) {
+                    return false;
+                }
                 int i = flags;
                 return audioPlayerManager.playSound(context.entity().geoInstance(), id, soundName, (flags & 1) == 1, sound -> {
                     if (sound == null) {

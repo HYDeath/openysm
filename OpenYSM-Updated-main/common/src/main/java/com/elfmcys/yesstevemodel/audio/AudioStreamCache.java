@@ -1,35 +1,27 @@
 package com.elfmcys.yesstevemodel.audio;
 
-import com.elfmcys.yesstevemodel.ResourceCleanupHelper;
 import com.elfmcys.yesstevemodel.client.model.ModelAssembly;
 import com.mojang.blaze3d.systems.RenderSystem;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
-import net.minecraft.client.Minecraft;
 
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.UnsupportedAudioFileException;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
-import java.util.IdentityHashMap;
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class AudioStreamCache {
 
     private static final int MAX_AUTO_CACHE_SECONDS = 30;
 
-    private static final IdentityHashMap<ModelAssembly, WeakReference<CachedAudioStreamProvider>> providerCache = new IdentityHashMap<>();
+    /** What a file may claim as its rate; more is no sound that anybody can play. */
+    private static final int MAX_SAMPLE_RATE = 192_000;
 
-    private static final Object LOCK = new Object();
-
-    public static void discard(ModelAssembly assembly) {
-        if (assembly == null) {
-            return;
-        }
-        synchronized (LOCK) {
-            providerCache.remove(assembly);
-        }
-    }
+    /** Holds neither the model nor its sounds: the sounds live as long as somebody who wears the model has the provider. */
+    private static final Map<ModelAssembly, WeakReference<CachedAudioStreamProvider>> providerCache = new WeakHashMap<>();
 
     public static IAudioStreamProvider getOrCreateProvider(ModelAssembly renderContext) {
         CachedAudioStreamProvider existingProvider;
@@ -39,11 +31,6 @@ public class AudioStreamCache {
             return existingProvider;
         }
         CachedAudioStreamProvider newProvider = new CachedAudioStreamProvider();
-        ResourceCleanupHelper.registerCleanup(newProvider, renderContext, it -> {
-            Minecraft.getInstance().execute(() -> {
-                providerCache.remove(it);
-            });
-        });
         providerCache.put(renderContext, new WeakReference<>(newProvider));
         return newProvider;
     }
@@ -52,28 +39,40 @@ public class AudioStreamCache {
 
         private final ConcurrentHashMap<AudioTrackData, CachedAudioEntry> cachedEntries = new ConcurrentHashMap<>();
 
-        private final ConcurrentHashMap<AudioTrackData, Object> pendingTracks = new ConcurrentHashMap<>();
+        /** Sounds that a stream is collecting right now. */
+        private final ConcurrentHashMap<AudioTrackData, AudioCacheBuilder> pendingTracks = new ConcurrentHashMap<>();
 
         CachedAudioStreamProvider() {
         }
 
-        public void cacheAudioData(AudioTrackData trackData, ByteBuffer byteBuffer, IntArrayList intArrayList) {
-            this.cachedEntries.put(trackData, new CachedAudioEntry(byteBuffer, new AudioFormat(trackData.getSampleRate(), 16, 1, true, false), intArrayList));
-            this.pendingTracks.remove(trackData);
+        public void cacheAudioData(AudioTrackData trackData, ByteBuffer byteBuffer, AudioFormat format, IntArrayList intArrayList) {
+            this.cachedEntries.put(trackData, new CachedAudioEntry(byteBuffer, format, intArrayList));
+        }
+
+        /** True when this builder is the one that collects the sound. */
+        boolean claim(AudioTrackData trackData, AudioCacheBuilder builder) {
+            AudioCacheBuilder other = this.pendingTracks.putIfAbsent(trackData, builder);
+            return other == null || other == builder;
+        }
+
+        void unclaim(AudioTrackData trackData, AudioCacheBuilder builder) {
+            this.pendingTracks.remove(trackData, builder);
         }
 
         @Override
         public IAudioStreamSupport createAudioStream(AudioTrackData trackData) throws UnsupportedAudioFileException, IOException {
-            AudioCacheBuilder cacheBuilder;
             CachedAudioEntry audioEntry = this.cachedEntries.get(trackData);
             if (audioEntry != null) {
                 return new SeekableAudioStream(audioEntry.audioData.duplicate(), audioEntry.seekPositions, audioEntry.audioFormat);
             }
-            if (trackData.getDuration() / trackData.getSampleRate() <= MAX_AUTO_CACHE_SECONDS && !this.pendingTracks.contains(trackData)) {
+            int rate = trackData.getSampleRate();
+            if (rate <= 0 || rate > MAX_SAMPLE_RATE) {
+                throw new UnsupportedAudioFileException("Sample rate " + rate);
+            }
+            long duration = trackData.getDuration();
+            AudioCacheBuilder cacheBuilder = null;
+            if (duration > 0 && duration / rate <= MAX_AUTO_CACHE_SECONDS && !this.pendingTracks.containsKey(trackData)) {
                 cacheBuilder = new AudioCacheBuilder(this, trackData);
-                this.pendingTracks.put(trackData, AudioStreamCache.LOCK);
-            } else {
-                cacheBuilder = null;
             }
             return switch (trackData.getCodec()) {
                 case VORBIS -> new OggVorbisAudioStream(trackData.getData(), cacheBuilder);

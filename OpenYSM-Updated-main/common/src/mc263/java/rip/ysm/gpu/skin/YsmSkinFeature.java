@@ -2,6 +2,7 @@ package rip.ysm.gpu.skin;
 
 import com.elfmcys.yesstevemodel.client.perf.YsmPerf;
 import com.elfmcys.yesstevemodel.geckolib3.geo.NativeModelRenderer;
+import com.elfmcys.yesstevemodel.geckolib3.geo.PoseCache;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
@@ -21,6 +22,7 @@ import rip.ysm.render.YsmBufferSource;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -33,6 +35,7 @@ public final class YsmSkinFeature {
 
     /** 4 texels of model matrix + 3 texels of normal matrix, RGBA32F. */
     private static final int BONE_BYTES = 7 * 16;
+    private static final int BONE_FLOATS = BONE_BYTES / 4;
     private static final long UPLOAD_ALIGNMENT = 256L;
     /** std140 YsmDraw: vec4 Tint, ivec2 OverlayUV, ivec2 LightUV, ivec4 Options. */
     private static final int DRAW_BYTES = 48;
@@ -67,6 +70,10 @@ public final class YsmSkinFeature {
         private boolean drawAnnounced;
         private ByteBuffer boneScratch = MemoryUtil.memAlloc(BONE_BYTES * 256);
         private final ByteBuffer drawScratch = MemoryUtil.memAlloc(DRAW_BYTES);
+        private float[] packed = new float[BONE_FLOATS * 256];
+        private static long byteChecks;
+        private static long byteErrors;
+        private static long byteLog;
 
         @Override
         public void prepareGroup(FeatureFrameContext context, List<Submit> submits, boolean strictlyOrdered) {
@@ -100,32 +107,20 @@ public final class YsmSkinFeature {
             PreparedRenderType prepared = submit.renderType().prepare();
 
             ByteBuffer bonesData = boneBuffer(bones * BONE_BYTES);
-            int mask = frame.mask;
-            float[] mats = frame.mats;
-            float[] norms = frame.norms;
-            boolean[] visible = frame.visible;
-            for (int b = 0; b < bones; b++) {
-                boolean show = visible[b];
-                if (show && mask != 0) {
-                    int partMask = mesh.partMasks[b];
-                    show = partMask == mask || partMask == 3;
+            if (PoseCache.isEnabled()) {
+                if (this.packed.length < bones * BONE_FLOATS) {
+                    this.packed = new float[Math.max(bones * BONE_FLOATS, this.packed.length * 2)];
                 }
-                if (show) {
-                    int m = b * 16;
-                    for (int k = 0; k < 16; k++) {
-                        bonesData.putFloat(mats[m + k]);
-                    }
-                    int n = b * 9;
-                    for (int c = 0; c < 3; c++) {
-                        bonesData.putFloat(norms[n + c * 3]).putFloat(norms[n + c * 3 + 1]).putFloat(norms[n + c * 3 + 2]).putFloat(0.0f);
-                    }
-                } else {
-                    for (int k = 0; k < 14; k++) {
-                        bonesData.putLong(0L);
-                    }
+                packBones(frame.mats, frame.norms, frame.visible, mesh.partMasks, frame.mask, bones, this.packed);
+                bonesData.asFloatBuffer().put(this.packed, 0, bones * BONE_FLOATS);
+                bonesData.limit(bones * BONE_BYTES);
+                if (PoseCache.VERIFY) {
+                    checkBytes(bonesData, frame, mesh);
                 }
+            } else {
+                writeBones(bonesData, frame, mesh);
+                bonesData.flip();
             }
-            bonesData.flip();
 
             TransientMemory memory = RenderSystem.getDevice().createCommandEncoder().transientMemory();
             GpuBufferSlice boneSlice = memory.uploadGpu(bonesData, UPLOAD_ALIGNMENT, GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER, bonesData.remaining(), 16L);
@@ -153,6 +148,86 @@ public final class YsmSkinFeature {
 
             GpuBufferSlice drawSlice = memory.uploadGpu(draw, UPLOAD_ALIGNMENT, GpuBuffer.USAGE_UNIFORM, draw.remaining(), DRAW_BYTES);
             return new Prepared(prepared, mesh, boneSlice, drawSlice);
+        }
+
+        /**
+         * The bones in the layout of the shader's BoneData, as plain floats that go into the buffer in one copy. Writing them one putFloat
+         * at a time took 0.2 ms a frame for 21 models in one game session and 1.4 ms in the next, for the same models.
+         * Every float is written, so nothing of the model packed before is left in a hidden bone.
+         */
+        private static void packBones(float[] mats, float[] norms, boolean[] visible, int[] partMasks, int mask, int bones, float[] out) {
+            for (int b = 0; b < bones; b++) {
+                int o = b * BONE_FLOATS;
+                if (!visible[b] || (mask != 0 && partMasks[b] != mask && partMasks[b] != 3)) {
+                    Arrays.fill(out, o, o + BONE_FLOATS, 0.0f);
+                    continue;
+                }
+                System.arraycopy(mats, b * 16, out, o, 16);
+                int n = b * 9;
+                out[o + 16] = norms[n];
+                out[o + 17] = norms[n + 1];
+                out[o + 18] = norms[n + 2];
+                out[o + 19] = 0.0f;
+                out[o + 20] = norms[n + 3];
+                out[o + 21] = norms[n + 4];
+                out[o + 22] = norms[n + 5];
+                out[o + 23] = 0.0f;
+                out[o + 24] = norms[n + 6];
+                out[o + 25] = norms[n + 7];
+                out[o + 26] = norms[n + 8];
+                out[o + 27] = 0.0f;
+            }
+        }
+
+        /** The way it was done before {@link #packBones}; used with the pose cache off, and to check the new way. */
+        private static void writeBones(ByteBuffer bonesData, NativeModelRenderer.SkinFrame frame, YsmSkinMesh mesh) {
+            int bones = mesh.boneCount;
+            int mask = frame.mask;
+            float[] mats = frame.mats;
+            float[] norms = frame.norms;
+            boolean[] visible = frame.visible;
+            for (int b = 0; b < bones; b++) {
+                boolean show = visible[b];
+                if (show && mask != 0) {
+                    int partMask = mesh.partMasks[b];
+                    show = partMask == mask || partMask == 3;
+                }
+                if (show) {
+                    int m = b * 16;
+                    for (int k = 0; k < 16; k++) {
+                        bonesData.putFloat(mats[m + k]);
+                    }
+                    int n = b * 9;
+                    for (int c = 0; c < 3; c++) {
+                        bonesData.putFloat(norms[n + c * 3]).putFloat(norms[n + c * 3 + 1]).putFloat(norms[n + c * 3 + 2]).putFloat(0.0f);
+                    }
+                } else {
+                    for (int k = 0; k < 14; k++) {
+                        bonesData.putLong(0L);
+                    }
+                }
+            }
+        }
+
+        /** -Dysm.debug.posecache=verify : both ways have to give the same bytes. */
+        private void checkBytes(ByteBuffer got, NativeModelRenderer.SkinFrame frame, YsmSkinMesh mesh) {
+            ByteBuffer want = MemoryUtil.memAlloc(mesh.boneCount * BONE_BYTES);
+            try {
+                writeBones(want, frame, mesh);
+                want.flip();
+                int at = got.mismatch(want);
+                byteChecks++;
+                if (at >= 0 && byteErrors++ < 20) {
+                    com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.error("[YSM] pose cache differs: uploaded byte {} of {} (bone {} of {})", at, want.limit(), at / BONE_BYTES, mesh.boneCount);
+                }
+                long now = System.currentTimeMillis();
+                if (now - byteLog > 5000L) {
+                    byteLog = now;
+                    com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.info("[YSM] bone upload check: {} uploads, {} with a different byte", byteChecks, byteErrors);
+                }
+            } finally {
+                MemoryUtil.memFree(want);
+            }
         }
 
         private ByteBuffer boneBuffer(int bytes) {

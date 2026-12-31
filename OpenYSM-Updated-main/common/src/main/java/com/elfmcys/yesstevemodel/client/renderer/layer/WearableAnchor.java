@@ -10,10 +10,10 @@ import com.mojang.blaze3d.vertex.PoseStack;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.WeakHashMap;
 
 /**
  * Hangs a vanilla cape or elytra on the animated torso, at the top of its back,
@@ -30,8 +30,9 @@ public final class WearableAnchor {
     private static final float FIT_MIN = 0.25f;
     private static final float FIT_MAX = 2.5f;
     private static final float HEAD_GAP_PX = 2.5f;
-    private static final Map<GeoModel, Resolved> CACHE = Collections.synchronizedMap(new IdentityHashMap<>());
-    private static final Map<GeoModel, Boolean> LOGGED = Collections.synchronizedMap(new IdentityHashMap<>());
+    /** One entry for all players with a model, so nothing of a single player may be in it; it goes away with the model. */
+    private static final Map<GeoModel, Resolved> CACHE = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<GeoModel, Boolean> LOGGED = Collections.synchronizedMap(new WeakHashMap<>());
 
     private WearableAnchor() {
     }
@@ -48,8 +49,11 @@ public final class WearableAnchor {
             logOnce(model, "vanilla", resolved.joint, "vanilla", 1.0f, "vanilla", 0.0f, 0.0f);
             return Kind.VANILLA;
         }
-        for (IBone bone : resolved.chain) {
-            RenderUtils.prepMatrixForBone(poseStack, bone);
+        for (int id : resolved.chain) {
+            IBone bone = model.bones().get(id);
+            if (bone != null) {
+                RenderUtils.prepMatrixForBone(poseStack, bone);
+            }
         }
         float back = resolved.back;
         if (capeInset && resolved.applyCapeInset) {
@@ -86,8 +90,8 @@ public final class WearableAnchor {
             if (!above.isEmpty() && head.getName().equals(above.get(above.size() - 1).getName())) {
                 above.remove(above.size() - 1);
             }
-            List<IBone> chain = toBones(model, above);
-            if (!chain.isEmpty()) {
+            int[] chain = boneIds(model, above);
+            if (chain.length > 0) {
                 GeoBone torso = deepestBelow(above, head.getPivotY());
                 Cube cube = torso == null ? null : largestCube(model, torso.getName());
                 Fit fit = fitFromJoints(model, head);
@@ -111,7 +115,7 @@ public final class WearableAnchor {
                 resolved.centerX = head.getPivotX() / 16.0f;
                 resolved.top = head.getPivotY() / 16.0f;
                 resolved.back = back;
-                resolved.torso = torso != null ? torso.getName() : chain.get(chain.size() - 1).getName();
+                resolved.torso = torso != null ? torso.getName() : above.get(above.size() - 1).getName();
                 resolved.joint = head.getName();
                 resolved.applyCapeInset = cube != null && back == cube.maxZ;
                 return resolved;
@@ -192,8 +196,8 @@ public final class WearableAnchor {
         if (cube == null) {
             return null;
         }
-        List<IBone> chain = toBones(model, ancestors(model, torso));
-        if (chain.isEmpty()) {
+        int[] chain = boneIds(model, ancestors(model, torso));
+        if (chain.length == 0) {
             return null;
         }
         float width = (cube.maxX - cube.minX) * 16.0f;
@@ -239,15 +243,8 @@ public final class WearableAnchor {
         return stack;
     }
 
-    private static List<IBone> toBones(AnimatedGeoModel model, List<GeoBone> geos) {
-        List<IBone> chain = new ArrayList<>(geos.size());
-        for (GeoBone geo : geos) {
-            IBone bone = model.bones().get(geo.getBoneId());
-            if (bone != null) {
-                chain.add(bone);
-            }
-        }
-        return chain;
+    private static int[] boneIds(AnimatedGeoModel model, List<GeoBone> geos) {
+        return geos.stream().mapToInt(GeoBone::getBoneId).filter(id -> model.bones().containsKey(id)).toArray();
     }
 
     private static GeoBone findNamed(AnimatedGeoModel model, String name) {
@@ -348,7 +345,7 @@ public final class WearableAnchor {
 
     private static final class Resolved {
         Kind kind = Kind.VANILLA;
-        List<IBone> chain = List.of();
+        int[] chain = {};
         float centerX;
         float top;
         float back;

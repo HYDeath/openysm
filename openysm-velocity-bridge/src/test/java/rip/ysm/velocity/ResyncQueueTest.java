@@ -117,6 +117,46 @@ class ResyncQueueTest {
     }
 
     @Test
+    void everybodyHearsOfAReloadHoweverManyThereAre() {
+        Fixture f = new Fixture(20, 3);
+        for (int i = 0; i < 300; i++) {
+            f.queue.enqueue(new UUID(0L, i), ResyncQueue.Reason.RELOAD, 0L);
+        }
+        for (int i = 0; i < 1_100; i++) { // 110 s, at 3 players a second
+            f.advanceMillis(100);
+            f.queue.tick();
+        }
+        assertEquals(300, f.started.stream().distinct().count());
+        assertEquals(0L, f.queue.droppedTotal());
+    }
+
+    @Test
+    void theTimeSpentWaitingForOnesTurnDoesNotCountAsBusy() {
+        Fixture f = new Fixture(20, 1);
+        for (int i = 0; i < 45; i++) {
+            f.queue.enqueue(new UUID(0L, i), ResyncQueue.Reason.RELOAD, 0L);
+        }
+        for (int i = 0; i < 40; i++) {
+            f.advanceMillis(1_000);
+            f.queue.tick();
+        }
+        f.nextResult = ResyncQueue.Result.RETRY; // the last ones are busy when it is their turn
+        f.advanceMillis(1_000);
+        f.queue.tick();
+        int left = f.queue.size();
+        f.advanceMillis(1_000);
+        f.queue.tick();
+        assertEquals(left, f.queue.size(), "dropped at the first try");
+        f.nextResult = ResyncQueue.Result.STARTED;
+        for (int i = 0; i < 20; i++) {
+            f.advanceMillis(1_000);
+            f.queue.tick();
+        }
+        assertEquals(45, f.started.stream().distinct().count());
+        assertEquals(0L, f.queue.droppedTotal());
+    }
+
+    @Test
     void anOperatorForceIsNotDowngradedByAnEarlierReloadRequest() {
         Fixture f = new Fixture(20, 3);
         UUID player = UUID.randomUUID();
@@ -135,5 +175,17 @@ class ResyncQueueTest {
         f.advanceMillis(500);
         f.queue.tick();
         assertEquals(1, f.started.size());
+    }
+
+    /** A private model is offered to those who lack it, a new list goes to everybody whose list changed: one must not be taken for the other. */
+    @Test
+    void aReloadTakesThePlaceOfAnOffer() {
+        Fixture f = new Fixture(20, 3);
+        UUID player = UUID.randomUUID();
+        f.queue.enqueue(player, ResyncQueue.Reason.VISIBILITY, 0L);
+        f.queue.enqueue(player, ResyncQueue.Reason.RELOAD, 0L);
+        f.queue.enqueue(player, ResyncQueue.Reason.VISIBILITY, 0L);
+        f.queue.tick();
+        assertEquals(java.util.List.of(ResyncQueue.Reason.RELOAD), f.reasons);
     }
 }

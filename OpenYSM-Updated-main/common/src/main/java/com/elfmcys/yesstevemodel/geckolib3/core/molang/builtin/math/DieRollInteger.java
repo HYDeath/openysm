@@ -25,6 +25,7 @@ public class DieRollInteger extends ContextFunction<Object> {
         }
         int total = 0;
         RandomSource rnd = context.entity().random();
+        i = context.takeSteps(i);
         while (i-- > 0) {
             total += min + rnd.nextInt(range);
         }

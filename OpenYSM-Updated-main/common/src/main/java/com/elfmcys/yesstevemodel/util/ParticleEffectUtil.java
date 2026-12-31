@@ -71,6 +71,12 @@ public class ParticleEffectUtil {
             lifetime = Math.max(arguments.getAsInt(context, 9), 1);
         }
 
+        int allowed = context.takeSteps(Math.max(count, 1));
+        if (allowed == 0) {
+            return false;
+        }
+        count = Math.min(count, allowed);
+
         spawnParticles(context.entity().entity(), particleId, offset, delta, speed, count, lifetime, isAbsolute, context.entity().random());
         return true;
     }

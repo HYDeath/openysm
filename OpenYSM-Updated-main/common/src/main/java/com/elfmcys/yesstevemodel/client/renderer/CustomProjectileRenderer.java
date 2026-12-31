@@ -9,7 +9,7 @@ import net.minecraft.world.entity.projectile.Projectile;
 
 public class CustomProjectileRenderer {
     public static boolean renderProjectile(Projectile projectile, EntityRenderState state, float partialTick, PoseStack poseStack, YsmBufferSource multiBufferSource, int packedLight) {
-        return ProjectileCapability.get(projectile).map(cap -> {
+        return ProjectileCapability.findExisting(projectile).map(cap -> {
             if (cap.isModelInitialized() && cap.isModelReady()) {
                 RendererManager.getProjectileRenderer().render(cap.getEntity(), state, partialTick, poseStack, multiBufferSource, packedLight);
                 return false;

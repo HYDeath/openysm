@@ -3,6 +3,7 @@ package com.elfmcys.yesstevemodel.client.gui.button;
 import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.capability.PlayerCapability;
 import com.elfmcys.yesstevemodel.capability.StarModelsCapability;
+import com.elfmcys.yesstevemodel.client.FavouriteModels;
 import com.elfmcys.yesstevemodel.network.NetworkHandler;
 import com.elfmcys.yesstevemodel.network.message.C2SSetStarModelPacket;
 import net.minecraft.client.Minecraft;
@@ -49,9 +50,11 @@ public class ModIconButton extends FlatColorButton {
                     String str = cap.getModelId();
                     if (cap2.containsModel(str)) {
                         cap2.removeModel(str);
+                        FavouriteModels.keep(str, false);
                         NetworkHandler.sendToServer(C2SSetStarModelPacket.remove(str));
                     } else {
                         cap2.addModel(str);
+                        FavouriteModels.keep(str, true);
                         NetworkHandler.sendToServer(C2SSetStarModelPacket.add(str));
                     }
                 });

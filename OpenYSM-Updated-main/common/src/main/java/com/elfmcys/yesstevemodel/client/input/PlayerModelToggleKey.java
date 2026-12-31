@@ -2,11 +2,8 @@ package com.elfmcys.yesstevemodel.client.input;
 
 import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.client.gui.DisclaimerScreen;
-import com.elfmcys.yesstevemodel.client.gui.ExtraPlayerConfigScreen;
 import com.elfmcys.yesstevemodel.client.gui.PlayerModelScreen;
 import com.elfmcys.yesstevemodel.config.GeneralConfig;
-import com.elfmcys.yesstevemodel.config.ServerConfig;
-import com.elfmcys.yesstevemodel.network.NetworkHandler;
 import com.elfmcys.yesstevemodel.util.InputUtil;
 import com.mojang.blaze3d.platform.InputConstants;
 import dev.architectury.event.EventResult;
@@ -19,7 +16,7 @@ import rip.ysm.api.client.KeyMappingFactory;
 
 public final class PlayerModelToggleKey {
 
-    public static final KeyMapping KEY_MAPPING = KeyMappingFactory.createInGameAlt("key.yes_steve_model.player_model.desc", rip.ysm.compat.mc.McClient.keyboard(), 28, KeyMappingFactory.YSM_CATEGORY);
+    public static final KeyMapping KEY_MAPPING = KeyMappingFactory.createInGameAlt("key.yes_steve_model.player_model.desc", rip.ysm.compat.mc.McClient.keyboard(), InputConstants.KEY_Y, KeyMappingFactory.YSM_CATEGORY);
 
     private PlayerModelToggleKey() {
     }
@@ -47,9 +44,7 @@ public final class PlayerModelToggleKey {
                 YesSteveModel.sendUnavailableMessage();
                 return;
             }
-            if (NetworkHandler.isClientConnected() && !ServerConfig.CAN_SWITCH_MODEL.get()) {
-                rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ExtraPlayerConfigScreen(null));
-            } else if (DisclaimerScreen.shouldShowDisclaimer()) {
+            if (DisclaimerScreen.shouldShowDisclaimer()) {
                 rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new DisclaimerScreen());
             } else {
                 rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new PlayerModelScreen());

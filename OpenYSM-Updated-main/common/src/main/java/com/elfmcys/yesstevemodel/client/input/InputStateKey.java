@@ -14,6 +14,9 @@ public class InputStateKey {
 
     public static volatile boolean[] mouseStates = new boolean[8];
 
+    /** Something was pressed since all of them were let go. */
+    private static boolean anyDown;
+
     private static final int[] SCANCODE_TO_GLFW = new int[512];
 
     static {
@@ -107,26 +110,54 @@ public class InputStateKey {
         });
     }
 
+    /**
+     * Every tick. While a screen is open, or the window is in the background, the game does not say that a key was let go: all of them
+     * count as up then, and one that is still held counts again when it is pressed again.
+     */
+    public static void tick() {
+        if (anyDown && !InputUtil.isPlayerReady()) {
+            letGo();
+        }
+    }
+
+    private static void letGo() {
+        anyDown = false;
+        Arrays.fill(keyStates, false);
+        Arrays.fill(mouseStates, false);
+    }
+
     private static void onKeyInput(int scancode, int action) {
-        if (!YesSteveModel.isAvailable() || !InputUtil.isPlayerReady() || scancode < 0 || scancode >= SCANCODE_TO_GLFW.length) {
+        if (!YesSteveModel.isAvailable()) {
             return;
         }
-        int keyCode = SCANCODE_TO_GLFW[scancode];
+        if (!InputUtil.isPlayerReady()) {
+            letGo(); // the screen may be closed again before the next tick
+            return;
+        }
+        if (scancode < 0 || scancode >= SCANCODE_TO_GLFW.length) {
+            return;
+        }
+        int keyCode = com.mojang.blaze3d.platform.InputConstants.KEY_ESCAPE == 256 ? scancode : SCANCODE_TO_GLFW[scancode]; // 26.1.2 already gives the numbers of GLFW
         if (keyCode < 32 || keyCode > 348) {
             return;
         }
         if (action == 1) {
             keyStates[keyCode] = true;
+            anyDown = true;
         } else if (action == 0) {
             keyStates[keyCode] = false;
         }
     }
 
     private static void onMouseInput(int button, int action) {
-        if (!YesSteveModel.isAvailable() || !InputUtil.isPlayerReady()) {
+        if (!YesSteveModel.isAvailable()) {
             return;
         }
-        int glfwButton = switch (button) {
+        if (!InputUtil.isPlayerReady()) {
+            letGo();
+            return;
+        }
+        int glfwButton = com.mojang.blaze3d.platform.InputConstants.KEY_ESCAPE == 256 ? button : switch (button) { // the same for the buttons
             case 1 -> 0;
             case 3 -> 1;
             case 2 -> 2;
@@ -142,6 +173,7 @@ public class InputStateKey {
         }
         if (action == 1) {
             mouseStates[glfwButton] = true;
+            anyDown = true;
         } else if (action == 0) {
             mouseStates[glfwButton] = false;
         }

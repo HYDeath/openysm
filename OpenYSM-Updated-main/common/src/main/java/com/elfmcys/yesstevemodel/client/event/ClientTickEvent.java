@@ -4,6 +4,7 @@ import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.audio.ObjectPool;
 import com.elfmcys.yesstevemodel.capability.PlayerCapability;
 import com.elfmcys.yesstevemodel.client.ClientModelManager;
+import com.elfmcys.yesstevemodel.client.input.InputStateKey;
 import com.elfmcys.yesstevemodel.client.input.JoinPlayerAnimationKey;
 import com.elfmcys.yesstevemodel.client.upload.ModelUploadSession;
 import com.elfmcys.yesstevemodel.client.upload.UploadManager;
@@ -30,6 +31,7 @@ public final class ClientTickEvent {
         if (!YesSteveModel.isAvailable()) {
             return;
         }
+        InputStateKey.tick();
         UploadManager.processPendingUploads();
         ModelUploadSession.tickCurrent();
         ClientModelManager.flushPendingModels();
@@ -39,6 +41,7 @@ public final class ClientTickEvent {
                 .orElse(60);
         LocalPlayer localPlayer = client.player;
         if (localPlayer != null) {
+            ClientModelManager.tellOfCutUpload();
             PlayerCapability.get(localPlayer).ifPresent(cap -> cap.tickAnimations());
         }
     }

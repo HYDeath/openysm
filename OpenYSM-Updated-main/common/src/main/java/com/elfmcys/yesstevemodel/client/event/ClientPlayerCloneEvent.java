@@ -2,6 +2,7 @@ package com.elfmcys.yesstevemodel.client.event;
 
 import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.capability.PlayerCapability;
+import com.elfmcys.yesstevemodel.client.FavouriteModels;
 import com.elfmcys.yesstevemodel.network.NetworkHandler;
 import dev.architectury.event.events.client.ClientPlayerEvent;
 import net.minecraft.client.player.LocalPlayer;
@@ -18,7 +19,11 @@ public final class ClientPlayerCloneEvent {
     }
 
     private static void onClientPlayerRespawn(LocalPlayer oldPlayer, LocalPlayer newPlayer) {
-        if (!YesSteveModel.isAvailable() || !NetworkHandler.isClientConnected()) {
+        if (!YesSteveModel.isAvailable()) {
+            return;
+        }
+        FavouriteModels.giveTo(newPlayer);
+        if (!NetworkHandler.isClientConnected()) {
             return;
         }
         CapabilityLifecycle.revive(oldPlayer);

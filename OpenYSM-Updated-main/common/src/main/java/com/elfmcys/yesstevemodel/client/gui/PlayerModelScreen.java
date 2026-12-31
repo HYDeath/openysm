@@ -2,6 +2,7 @@ package com.elfmcys.yesstevemodel.client.gui;
 
 import com.elfmcys.yesstevemodel.NativeLibLoader;
 import com.elfmcys.yesstevemodel.client.ClientModelManager;
+import com.elfmcys.yesstevemodel.client.ModelWords;
 import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.client.entity.PlayerPreviewEntity;
 import com.elfmcys.yesstevemodel.capability.PlayerCapability;
@@ -31,7 +32,6 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.gui.components.Checkbox;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.InventoryScreen;
@@ -52,7 +52,7 @@ import rip.ysm.gpu.GpuCapability;
 
 import java.util.*;
 
-public class PlayerModelScreen extends Screen implements IGuiWidget {
+public class PlayerModelScreen extends Screen implements IGuiWidget, ShowsModels {
 
     private static final String AUTHOR_SEARCH_PREFIX = "@";
 
@@ -105,7 +105,7 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
 
     private static String reviewButtonKey() {
         com.elfmcys.yesstevemodel.client.upload.ModelReviewState.Info info = com.elfmcys.yesstevemodel.client.upload.ModelReviewState.info();
-        return info == null || !info.reviewer() ? "" : "审核 (" + info.pendingTotal() + ")";
+        return info == null || !info.reviewer() ? "" : Component.translatable("gui.yes_steve_model.review.button", info.pendingTotal()).getString();
     }
 
     private void onReviewStateChanged() {
@@ -251,6 +251,9 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
             lowerCase = StringPool.EMPTY;
         }
         boolean globalSearch = StringUtils.isNotBlank(lowerCase);
+        if (globalSearch) {
+            ClientModelManager.readMissingWords();
+        }
         if (this.category == Category.ALL) {
             this.filteredModels = globalSearch ? buildGlobalModelMap() : buildFilteredModelMap();
             for (String modelId : ClientModelManager.getKnownModelIds()) {
@@ -269,6 +272,11 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
                         this.filteredModels.put(entry.getKey(), entry.getValue());
                     }
                 }
+                for (String modelId : ClientModelManager.getKnownModelIds()) {
+                    if (cap.containsModel(modelId) || !ClientModelManager.needsAuth(modelId)) {
+                        this.filteredModels.putIfAbsent(modelId, null);
+                    }
+                }
             });
         }
         if (this.category == Category.STAR) {
@@ -278,12 +286,17 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
                         this.filteredModels.put(entry.getKey(), entry.getValue());
                     }
                 }
+                for (String modelId : ClientModelManager.getKnownModelIds()) { // also those that are not loaded right now
+                    if (cap2.containsModel(modelId)) {
+                        this.filteredModels.putIfAbsent(modelId, null);
+                    }
+                }
             });
         }
         if (StringUtils.isBlank(lowerCase)) {
             this.filteredModels.entrySet().removeIf(entry -> {
                 Pair<String, String> pair = FileTypeUtil.splitFileNameAndParentDir(entry.getKey());
-                return this.hiddenModels.contains(pair.left()) || !pair.right().equals(currentPath);
+                return isHidden(entry.getKey()) || !pair.right().equals(currentPath);
             });
             this.filteredPacks.entrySet().removeIf(entry2 -> {
                 return !isDirectChild(currentPath, entry2.getKey());
@@ -342,15 +355,24 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
         return true;
     }
 
+    private boolean isHidden(String modelId) {
+        return this.hiddenModels.contains(modelId) || this.hiddenModels.contains(FileTypeUtil.splitFileNameAndParentDir(modelId).left());
+    }
+
     private boolean shouldFilterModel(String str, ModelAssembly modelAssembly, String str2) {
         String fileName = FileTypeUtil.splitFileNameAndParentDir(str).left();
-        if (this.hiddenModels.contains(fileName)) {
+        if (isHidden(str)) {
             return true;
         }
         if (StringUtils.isBlank(str2)) {
             return false;
         }
         if (modelAssembly == null) {
+            ModelWords words = ClientModelManager.wordsOf(str);
+            String locale = Minecraft.getInstance().getLanguageManager().getSelected();
+            if (words != null && (str2.startsWith(AUTHOR_SEARCH_PREFIX) ? words.matchesAuthor(str2.substring(AUTHOR_SEARCH_PREFIX.length()), locale) : words.matches(str2, locale))) {
+                return false;
+            }
             return !str.toLowerCase(Locale.ENGLISH).contains(str2) && !fileName.toLowerCase(Locale.ENGLISH).contains(str2);
         }
         if (str2.startsWith(TAG_SEARCH_PREFIX)) {
@@ -445,14 +467,6 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
                 navigateUp();
             }).setTooltipText("gui.back"));
         }
-        addRenderableWidget(Checkbox.builder(Component.translatable("gui.yes_steve_model.show_model_id_first"), Minecraft.getInstance().font)
-                .pos(this.guiLeft + 5, this.guiTop - 22)
-                .selected(GeneralConfig.SHOW_MODEL_ID_FIRST.get())
-                .onValueChange((cb, newValue) -> {
-                    GeneralConfig.SHOW_MODEL_ID_FIRST.set(newValue);
-                    GeneralConfig.SHOW_MODEL_ID_FIRST.save();
-                })
-                .build());
         addRenderableWidget(new IconButton(this.guiLeft + 328, this.guiTop + 5, 18, 18, 32, 0, button4 -> {
             if (this.category != Category.ALL) {
                 this.category = Category.ALL;
@@ -482,7 +496,7 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
             rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ModelUploadScreen(this));
         });
         uploadButton.active = canUpload;
-        uploadButton.setTooltipLines(java.util.Collections.singletonList(Component.literal(canUpload ? "上传模型（需管理员审核）" : "服务器未开启上传，或不是 OpenYSM 服务器")));
+        uploadButton.setTooltipLines(java.util.Collections.singletonList(Component.translatable(canUpload ? "gui.yes_steve_model.upload.button" : "gui.yes_steve_model.upload.button.off")));
         addRenderableWidget(uploadButton);
         if (npcModelSelection == null && ClientModelManager.isOysmServer()) {
             com.elfmcys.yesstevemodel.client.upload.ModelReviewState.removeListener(reviewListener);
@@ -494,7 +508,7 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
             reviewButtonKey = reviewButtonKey();
             if (!reviewButtonKey.isEmpty()) {
                 // Above the panel when there is room; on short windows (GUI height < 280) that row is off-screen,
-                // so use the empty bottom-left corner of the model grid, left of "Pre Page".
+                // so use the empty bottom-left corner of the model grid, left of "Previous".
                 boolean roomAbove = this.guiTop - 22 >= 2;
                 int rx = roomAbove ? this.guiLeft + 340 : this.guiLeft + 143;
                 int ry = roomAbove ? this.guiTop - 22 : this.guiTop + 215;
@@ -502,7 +516,7 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
                 int rh = roomAbove ? 18 : 14;
                 addRenderableWidget(new FlatColorButton(rx, ry, rw, rh, Component.literal(reviewButtonKey),
                         button -> ModelReviewScreen.open(this)))
-                        .setTooltipLines(java.util.Collections.singletonList(Component.literal("审核玩家上传的模型")));
+                        .setTooltipLines(java.util.Collections.singletonList(Component.translatable("gui.yes_steve_model.review.button.tip")));
             }
         }
         addRenderableWidget(new IconButton(this.guiLeft + 357, this.guiTop + 5, 18, 18, 80, 0, button9 -> {
@@ -602,9 +616,10 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
         guiGraphics.pose().popMatrix();
         if (StringUtils.isNotBlank(currentPath)) {
             int lineIndex = 0;
-            List listSplit = this.font.split(Component.literal("📂 " + currentPath).withStyle(ChatFormatting.GRAY), 270);
+            // beside the review button when there is one; not at all in a window without room above the panel
+            List listSplit = this.font.split(Component.literal("📂 " + currentPath).withStyle(ChatFormatting.GRAY), this.reviewButtonKey.isEmpty() ? 270 : 190);
             Iterator it = listSplit.iterator();
-            while (it.hasNext()) {
+            while (this.guiTop - listSplit.size() * 10 - 2 >= 0 && it.hasNext()) {
                 guiGraphics.text(this.font, (FormattedCharSequence) it.next(), this.guiLeft + 142, this.guiTop + (((-(listSplit.size() - lineIndex)) * 10) - 2), 0xFFF3F0E0);
                 lineIndex++;
             }
@@ -760,7 +775,7 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
             return true;
         }
         if (!this.searchBox.keyPressed(event)) {
-            return (this.searchBox.isFocused() && this.searchBox.isVisible() && event.key() != 41) || super.keyPressed(event);
+            return (this.searchBox.isFocused() && this.searchBox.isVisible() && event.key() != InputConstants.KEY_ESCAPE) || super.keyPressed(event);
         }
         if (!Objects.equals(value, this.searchBox.getValue())) {
             resetCurrentPage();
@@ -853,6 +868,11 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
         this.pendingWidgetRefresh = true;
     }
 
+    @Override
+    public List<String> shownModels() {
+        return this.sortedModelKeys == null || this.sortedPackKeys == null ? List.of() : ModelPages.cards(this.sortedModelKeys, this.sortedPackKeys.size(), getCurrentPage());
+    }
+
     public void collectPreviewModelIds(Set<String> out) {
         if (out == null || this.sortedModelKeys == null || this.sortedPackKeys == null) {
             return;
@@ -875,7 +895,7 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
         int modelEnd = Math.min(this.sortedModelKeys.size(), modelStart + 10);
         for (int i = modelStart; i < modelEnd; i++) {
             String modelId = this.sortedModelKeys.get(i);
-            if (this.filteredModels.get(modelId) == null) {
+            if (this.filteredModels.get(modelId) == null || !ClientModelManager.isLoaded(modelId)) {
                 ClientModelManager.loadCachedModelForPreview(modelId);
             }
         }
@@ -883,7 +903,7 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
         int nextEnd = Math.min(this.sortedModelKeys.size(), nextStart + 5);
         for (int i = nextStart; i < nextEnd; i++) {
             String modelId = this.sortedModelKeys.get(i);
-            if (this.filteredModels.get(modelId) == null) {
+            if (this.filteredModels.get(modelId) == null || !ClientModelManager.isLoaded(modelId)) {
                 ClientModelManager.loadCachedModelForPreview(modelId);
             }
         }

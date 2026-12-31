@@ -14,6 +14,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 
 @Environment(EnvType.CLIENT)
 public class VehicleCapability extends GeckoVehicleEntity {
@@ -49,6 +50,20 @@ public class VehicleCapability extends GeckoVehicleEntity {
     public void setOwnerModelId(String str) {
         setModelId(str);
         markModelInitialized();
+    }
+
+    /** What the next entity object with the same id takes over; null when no model was ever set. */
+    @Nullable
+    public Consumer<VehicleCapability> heritage() {
+        if (!isModelInitialized()) {
+            return null;
+        }
+        String modelId = getModelId();
+        Int2FloatOpenHashMapStruct properties = this.floatProperties;
+        return next -> {
+            next.setOwnerModelId(modelId);
+            next.floatProperties = properties;
+        };
     }
 
     public void setFloatMap(@NotNull Int2FloatOpenHashMap int2FloatOpenHashMap) {

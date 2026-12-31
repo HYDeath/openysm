@@ -95,8 +95,11 @@ public final class YesModelUtils {
                     ysmFileData = ysmToFileNew(tmp);
                 }
                 outputs.put(ysmFileData.left(), ysmFileData.right());
-            } catch (GeneralSecurityException | DataFormatException | IOException e) {
+            } catch (GeneralSecurityException | DataFormatException e) {
                 e.printStackTrace();
+            } catch (IOException e) {
+                e.printStackTrace();
+                break; // nobody knows where the next part begins
             }
         }
         return outputs;
@@ -105,7 +108,7 @@ public final class YesModelUtils {
     @NotNull
     private static Pair<String, byte[]> ysmToFile(ByteArrayInputStream tmp) throws IOException, GeneralSecurityException, DataFormatException {
         String name = readString(tmp);
-        int size = readInt(tmp);
+        int size = readSize(tmp);
 
         byte[] passwordBytes = new byte[16];
         byte[] ivBytes = new byte[16];
@@ -126,8 +129,8 @@ public final class YesModelUtils {
     @NotNull
     private static Pair<String, byte[]> ysmToFileNew(ByteArrayInputStream tmp) throws IOException, GeneralSecurityException, DataFormatException {
         String fileName = readBase64String(tmp);
-        int fileSize = readInt(tmp);
-        int cipherSecretKeySize = readInt(tmp);
+        int fileSize = readSize(tmp);
+        int cipherSecretKeySize = readSize(tmp);
 
         byte[] cipherSecretKey = new byte[cipherSecretKeySize];
         byte[] ivBytes = new byte[16];
@@ -164,14 +167,14 @@ public final class YesModelUtils {
     }
 
     private static String readString(ByteArrayInputStream stream) throws IOException {
-        int size = readInt(stream);
+        int size = readSize(stream);
         byte[] stringBytes = new byte[size];
         stream.read(stringBytes);
         return new String(stringBytes, StandardCharsets.UTF_8);
     }
 
     private static String readBase64String(ByteArrayInputStream stream) throws IOException {
-        int size = readInt(stream);
+        int size = readSize(stream);
         byte[] stringBytes = new byte[size];
         stream.read(stringBytes);
         return new String(Base64.getDecoder().decode(stringBytes), StandardCharsets.UTF_8);
@@ -182,6 +185,15 @@ public final class YesModelUtils {
     }
 
     @SuppressWarnings("all")
+    /** A length that the file names: never more than what is left of it. */
+    private static int readSize(ByteArrayInputStream stream) throws IOException {
+        int size = readInt(stream);
+        if (size < 0 || size > stream.available()) {
+            throw new IOException("a part of " + size + " bytes with " + stream.available() + " left");
+        }
+        return size;
+    }
+
     private static int readInt(ByteArrayInputStream stream) throws IOException {
         byte[] sizeBytes = new byte[4];
         stream.read(sizeBytes);

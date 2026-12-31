@@ -21,6 +21,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.item.ItemStack;
 import rip.ysm.compat.gun.tacz.ConditionTAC;
+import rip.ysm.compat.gun.tacz.Lookups;
 
 import java.lang.reflect.Method;
 import java.util.Collections;
@@ -76,6 +77,11 @@ public final class TacCompatImpl {
             diagnostic("startup", "modLoaded=" + loadedCache + " implementation=" + codeSource(TacCompatImpl.class));
         }
         return loadedCache;
+    }
+
+    public static boolean isLocalPlayerAiming() {
+        LocalPlayer player = Minecraft.getInstance().player;
+        return isLoaded() && player != null && Boolean.TRUE.equals(clientIsAim(player));
     }
 
     public static void registerControllerFunctions(CtrlBinding binding) {
@@ -359,10 +365,10 @@ public final class TacCompatImpl {
     private static String describeReloadState(Object operator) {
         if (operator == null) return "none";
         try {
-            Object state = operator.getClass().getMethod("getSynReloadState").invoke(operator);
+            Object state = Lookups.method(operator.getClass(), "getSynReloadState").invoke(operator);
             if (state == null) return "null";
-            Object type = state.getClass().getMethod("getStateType").invoke(state);
-            Object countDown = state.getClass().getMethod("getCountDown").invoke(state);
+            Object type = Lookups.method(state.getClass(), "getStateType").invoke(state);
+            Object countDown = Lookups.method(state.getClass(), "getCountDown").invoke(state);
             return type + "/" + countDown + "ms";
         } catch (Throwable error) {
             return "error";
@@ -383,8 +389,8 @@ public final class TacCompatImpl {
 
     private static long clientShootCooldown(LocalPlayer player) {
         try {
-            Class<?> type = Class.forName("com.tacz.guns.api.client.gameplay.IClientPlayerGunOperator");
-            Object operator = type.getMethod("fromLocalPlayer", LocalPlayer.class).invoke(null, player);
+            Class<?> type = Lookups.type("com.tacz.guns.api.client.gameplay.IClientPlayerGunOperator");
+            Object operator = Lookups.method(type, "fromLocalPlayer", LocalPlayer.class).invoke(null, player);
             return positiveLong(operator, "getClientShootCoolDown");
         } catch (Throwable error) {
             failure("clientShootCooldown", error);
@@ -485,7 +491,7 @@ public final class TacCompatImpl {
     private static boolean hasPositiveValue(Object operator, String method) {
         if (operator == null) return false;
         try {
-            Object value = operator.getClass().getMethod(method).invoke(operator);
+            Object value = Lookups.method(operator.getClass(), method).invoke(operator);
             return value instanceof Number number && number.doubleValue() > 0;
         } catch (Throwable error) {
             failure(method, error);
@@ -514,9 +520,9 @@ public final class TacCompatImpl {
 
     private static Boolean clientIsAim(LocalPlayer player) {
         try {
-            Class<?> type = Class.forName("com.tacz.guns.api.client.gameplay.IClientPlayerGunOperator");
-            Object operator = type.getMethod("fromLocalPlayer", LocalPlayer.class).invoke(null, player);
-            return operator == null ? null : (Boolean) type.getMethod("isAim").invoke(operator);
+            Class<?> type = Lookups.type("com.tacz.guns.api.client.gameplay.IClientPlayerGunOperator");
+            Object operator = Lookups.method(type, "fromLocalPlayer", LocalPlayer.class).invoke(null, player);
+            return operator == null ? null : (Boolean) Lookups.method(type, "isAim").invoke(operator);
         } catch (Throwable error) {
             failure("clientIsAim", error);
             return null;
@@ -599,7 +605,7 @@ public final class TacCompatImpl {
     private static long positiveLong(Object operator, String method) {
         if (operator == null) return 0;
         try {
-            Object value = operator.getClass().getMethod(method).invoke(operator);
+            Object value = Lookups.method(operator.getClass(), method).invoke(operator);
             return value instanceof Number number ? Math.max(0L, number.longValue()) : 0L;
         } catch (Throwable error) {
             failure(method, error);
@@ -610,10 +616,10 @@ public final class TacCompatImpl {
     private static boolean hasPositiveCooldown(Object operator, String method) {
         if (operator == null) return false;
         try {
-            Object value = operator.getClass().getMethod(method).invoke(operator);
+            Object value = Lookups.method(operator.getClass(), method).invoke(operator);
             if (value instanceof Number number) return number.doubleValue() > 0;
             if (value == null) return false;
-            return ((Number) value.getClass().getMethod("getCountDown").invoke(value)).doubleValue() > 0;
+            return ((Number) Lookups.method(value.getClass(), "getCountDown").invoke(value)).doubleValue() > 0;
         } catch (Throwable error) {
             failure(method, error);
             return false;
@@ -623,8 +629,8 @@ public final class TacCompatImpl {
     private static Object gunOperator(LivingEntity entity) {
         if (entity == null) return null;
         try {
-            Class<?> type = Class.forName("com.tacz.guns.api.entity.IGunOperator");
-            return type.getMethod("fromLivingEntity", LivingEntity.class).invoke(null, entity);
+            Class<?> type = Lookups.type("com.tacz.guns.api.entity.IGunOperator");
+            return Lookups.method(type, "fromLivingEntity", LivingEntity.class).invoke(null, entity);
         } catch (Throwable error) {
             failure("gunOperator", error);
             return null;
@@ -635,8 +641,8 @@ public final class TacCompatImpl {
         if (stack == null || stack.isEmpty()) return false;
         try {
             Object item = stack.getItem();
-            return Class.forName("com.tacz.guns.api.item.IGun").isInstance(item)
-                    || Class.forName("com.tacz.guns.compat.lrtactical.MeleeCompatItem").isInstance(item);
+            return Lookups.type("com.tacz.guns.api.item.IGun").isInstance(item)
+                    || Lookups.type("com.tacz.guns.compat.lrtactical.MeleeCompatItem").isInstance(item);
         } catch (Throwable error) {
             failure("isTaczGun", error);
             return false;
@@ -645,10 +651,10 @@ public final class TacCompatImpl {
 
     private static String getGunIdString(ItemStack stack) {
         try {
-            Class<?> type = Class.forName("com.tacz.guns.api.item.IGun");
+            Class<?> type = Lookups.type("com.tacz.guns.api.item.IGun");
             Object item = stack.getItem();
             if (!type.isInstance(item)) return null;
-            Object id = type.getMethod("getGunId", ItemStack.class).invoke(item, stack);
+            Object id = Lookups.method(type, "getGunId", ItemStack.class).invoke(item, stack);
             return id == null ? null : id.toString();
         } catch (Throwable error) {
             failure("getGunId", error);
@@ -664,12 +670,12 @@ public final class TacCompatImpl {
                 diagnosticOnce("gun:" + gunId, "gun", "id=" + gunId + " type=knife (melee gun)");
                 return "knife";
             }
-            Class<?> idType = Class.forName("net.minecraft.resources.Identifier");
-            Object id = idType.getMethod("parse", String.class).invoke(null, gunId);
-            Object optional = Class.forName("com.tacz.guns.api.TimelessAPI").getMethod("getCommonGunIndex", idType).invoke(null, id);
-            if (!(boolean) optional.getClass().getMethod("isPresent").invoke(optional)) return "rifle";
-            Object index = optional.getClass().getMethod("get").invoke(optional);
-            Object result = index.getClass().getMethod("getType").invoke(index);
+            Class<?> idType = Lookups.type("net.minecraft.resources.Identifier");
+            Object id = Lookups.method(idType, "parse", String.class).invoke(null, gunId);
+            Object optional = Lookups.method(Lookups.type("com.tacz.guns.api.TimelessAPI"), "getCommonGunIndex", idType).invoke(null, id);
+            if (!(boolean) Lookups.method(optional.getClass(), "isPresent").invoke(optional)) return "rifle";
+            Object index = Lookups.method(optional.getClass(), "get").invoke(optional);
+            Object result = Lookups.method(index.getClass(), "getType").invoke(index);
             String type = result == null ? "rifle" : result.toString();
             diagnosticOnce("gun:" + gunId, "gun", "id=" + gunId + " type=" + type);
             return type;
@@ -681,10 +687,10 @@ public final class TacCompatImpl {
 
     private static String getFireMode(ItemStack stack) {
         try {
-            Class<?> type = Class.forName("com.tacz.guns.api.item.IGun");
+            Class<?> type = Lookups.type("com.tacz.guns.api.item.IGun");
             Object item = stack.getItem();
             if (!type.isInstance(item)) return null;
-            Object mode = type.getMethod("getFireMode", ItemStack.class).invoke(item, stack);
+            Object mode = Lookups.method(type, "getFireMode", ItemStack.class).invoke(item, stack);
             return mode == null ? null : mode.toString();
         } catch (Throwable error) {
             failure("getFireMode", error);

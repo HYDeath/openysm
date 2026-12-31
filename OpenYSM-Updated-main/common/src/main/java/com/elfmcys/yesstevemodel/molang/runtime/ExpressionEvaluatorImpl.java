@@ -86,8 +86,11 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
                 Object val = b.visit(evaluator);
                 if (a instanceof AssignableVariableExpression) {
                     AssignableVariable var = ((AssignableVariableExpression) a).target();
-                    if (val instanceof Struct) {
-                        val = ((Struct) val).copy();
+                    if (val instanceof Struct struct) {
+                        if (evaluator.takeSteps(1 + struct.size() / 16) == 0) {
+                            return null;
+                        }
+                        val = struct.copy();
                     }
                     var.assign(evaluator, val);
                 } else if (a instanceof StructAccessExpression exp) {
@@ -157,8 +160,25 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
 
     private int working = 0;
 
+    private final ScriptBudget budget;
+
     public ExpressionEvaluatorImpl(@Nullable TEntity tentity) {
+        this(tentity, new ScriptBudget());
+    }
+
+    private ExpressionEvaluatorImpl(@Nullable TEntity tentity, ScriptBudget budget) {
         this.entity = tentity;
+        this.budget = budget;
+    }
+
+    @Override
+    public int takeSteps(int wanted) {
+        return this.budget.take(wanted);
+    }
+
+    @Override
+    public void setRemoteAllowance(@Nullable RemoteAllowance allowance) {
+        this.budget.setRemote(allowance);
     }
 
     @Override
@@ -169,9 +189,11 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
     @Override
     @Nullable
     public Object eval(@NotNull Expression expression) {
+        int outer = this.budget.enter(expression);
         try {
             return expression.visit(this);
         } finally {
+            this.budget.exit(outer);
             this.returnValue = null;
             this.op = null;
         }
@@ -179,9 +201,11 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
 
     @Override
     public float evalAsFloat(@NotNull Expression expression) {
+        int outer = this.budget.enter(expression);
         try {
             return evalFloat(expression);
         } finally {
+            this.budget.exit(outer);
             this.returnValue = null;
             this.op = null;
         }
@@ -189,9 +213,11 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
 
     @Override
     public boolean evalAsBoolean(@NotNull Expression expression) {
+        int outer = this.budget.enter(expression);
         try {
             return evalBool(expression);
         } finally {
+            this.budget.exit(outer);
             this.returnValue = null;
             this.op = null;
         }
@@ -289,6 +315,7 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
             this.working++;
         }
         Object objValueOf = DOUBLE_ZERO;
+        int outer = this.budget.enter(iterable);
         try {
             if (iterable instanceof List<Expression> list) {
                 final int size = list.size();
@@ -297,6 +324,9 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
                     Object obj = popReturnValue();
                     if (obj != null) {
                         objValueOf = obj;
+                        break;
+                    }
+                    if (this.budget.isStopped()) {
                         break;
                     }
                 }
@@ -308,10 +338,14 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
                         objValueOf = obj;
                         break;
                     }
+                    if (this.budget.isStopped()) {
+                        break;
+                    }
                 }
             }
             return objValueOf;
         } finally {
+            this.budget.exit(outer);
             this.returnValue = null;
             this.op = null;
             if (z) {
@@ -322,7 +356,7 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
 
     @NotNull
     public <TNewEntity> ExpressionEvaluatorImpl<TNewEntity> createChild(@Nullable TNewEntity tnewentity) {
-        return new ExpressionEvaluatorImpl<>(tnewentity);
+        return new ExpressionEvaluatorImpl<>(tnewentity, this.budget);
     }
 
     @Nullable
@@ -337,6 +371,9 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
     @Override
     @Nullable
     public Object visitCall(@NotNull CallExpression expression) {
+        if (!this.budget.mayCall()) {
+            return null;
+        }
         return expression.function().evaluate(this, expression.arguments());
     }
 
@@ -359,6 +396,9 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
             if (this.cnt > 0 && this.op != null) {
                 return null;
             }
+            if (this.budget.isStopped()) {
+                return null;
+            }
         }
         return objMo2074xaffeef43;
     }
@@ -370,7 +410,7 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
             final int size = expressions.size();
             for (int i = 0; i < size; i++) {
                 expressions.get(i).visit(this);
-                if (popReturnValue() != null) {
+                if (popReturnValue() != null || this.budget.isStopped()) {
                     return true;
                 }
                 StatementExpression.Op op = this.op;
@@ -391,13 +431,13 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
     }
 
     public void loopFunciton(@NotNull ExecutionScopeExpression executionScope, int n) {
-        for (int i = 0; i < n && !buildExecutionScope(executionScope); i++) {
+        for (int i = 0; i < n && this.budget.take(1) != 0 && !buildExecutionScope(executionScope); i++) {
         }
     }
 
     public void forEachFunction(@NotNull ExecutionScopeExpression executionScope, AssignableVariable variableAccess, Iterable<?> iterable) {
         Iterator<?> it = iterable.iterator();
-        while (it.hasNext()) {
+        while (it.hasNext() && this.budget.take(1) != 0) {
             variableAccess.assign(this, it.next());
             if (buildExecutionScope(executionScope)) {
                 return;

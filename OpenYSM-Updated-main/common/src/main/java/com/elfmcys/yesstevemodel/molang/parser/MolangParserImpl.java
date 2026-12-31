@@ -20,12 +20,18 @@ public final class MolangParserImpl implements MolangParser {
     private static final int PRECEDENCE_QUES = 1400;   // 三元条件运算符优先级的值必须与其他运算符不同
     private static final Object UNSET_FLAG = new Object();
 
+    /** Limits for what would otherwise end in a stack overflow: parentheses inside parentheses, and operators in a row. */
+    private static final int MAX_DEPTH = 1000;
+    private static final int MAX_OPERATORS = 2048;
+
     private final MolangLexer lexer;
     private final ObjectBinding binding;
 
     // the last parsed expression, returned by next()
     // we have to use Object and a flag since null is a valid value too
     private @Nullable Object current = UNSET_FLAG;
+
+    private int depth;
 
     MolangParserImpl(final @NotNull MolangLexer lexer, @NotNull ObjectBinding binding) {
         this.lexer = requireNonNull(lexer, "lexer");
@@ -168,16 +174,26 @@ public final class MolangParserImpl implements MolangParser {
             final @NotNull MolangLexer lexer,
             final int lastPrecedence
     ) throws IOException {
+        // one parser reads one text, so after an exception the depth does not matter
+        if (++this.depth > MAX_DEPTH) {
+            throw new ParseException("Expression is nested too deeply", lexer.cursor());
+        }
         Expression expr = parseSingle(lexer);
+        int operators = 0;
         while (true) {
+            if (++operators > MAX_OPERATORS) {
+                throw new ParseException("Expression has too many operators in a row", lexer.cursor());
+            }
             final Expression compoundExpr = parseCompound(lexer, expr, lastPrecedence);
 
             // current token
             final Token current = lexer.current();
             if (current.kind() == TokenKind.EOF || current.kind() == TokenKind.SEMICOLON) {
                 // found eof, stop parsing, return expr
+                this.depth--;
                 return compoundExpr;
             } else if (compoundExpr == expr) {
+                this.depth--;
                 return expr;
             }
 

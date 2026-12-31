@@ -1,6 +1,7 @@
 package rip.ysm.velocity;
 
 import org.slf4j.Logger;
+import rip.ysm.library.DamagedFile;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -17,6 +18,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * Holds every player's {@link PersistedState} and writes them to {@code player-states.properties}.
@@ -40,6 +42,18 @@ final class PlayerStateStore implements AutoCloseable {
     private volatile long lastFailureLogMillis;
     private volatile int lastWrittenRows;
     private volatile long writeCount;
+    /** The file has rows that could not be read, and there is no copy of it yet. */
+    private boolean copyNeeded;
+    /** The file is there, but it could not be opened at the start. It is tried again until that works, and nothing is saved before. */
+    private boolean unread;
+    /** It was taken away before it could be read. Whoever did that may bring it back, and then it counts. */
+    private boolean missed;
+    /** What the file was like after it was written here, once it is missed. */
+    private Object written;
+    /** So long after its last change a file that is brought back is taken for whole. An upload may write it in place. */
+    private static final long SETTLED_MILLIS = 3_000L;
+    private volatile boolean closing;
+    private volatile Supplier<String> defaultModel = () -> null;
 
     PlayerStateStore(Path file, Logger logger, long flushIntervalMillis) {
         this.file = file;
@@ -51,6 +65,11 @@ final class PlayerStateStore implements AutoCloseable {
         });
         long interval = Math.max(250L, flushIntervalMillis);
         this.writer.scheduleWithFixedDelay(this::flushQuietly, interval, interval, TimeUnit.MILLISECONDS);
+    }
+
+    /** What a player gets who has nothing stored. */
+    void setDefaultModel(Supplier<String> defaultModel) {
+        this.defaultModel = defaultModel;
     }
 
     Map<UUID, PersistedState> states() {
@@ -69,15 +88,45 @@ final class PlayerStateStore implements AutoCloseable {
         dirty.set(true);
     }
 
-    void load() {
-        if (!Files.isRegularFile(file)) {
+    synchronized void load() {
+        if (Files.notExists(file)) {
+            missed |= unread;
+            unread = false;
+            return;
+        }
+        if (missed) {
+            dirty.set(true); // who came meanwhile may not be in it
+        }
+        byte[] bytes;
+        try {
+            bytes = Files.readAllBytes(file);
+            unread = false;
+            missed = false;
+        } catch (IOException e) {
+            if (!unread) {
+                logger.warn("[OpenYSM] {} cannot be read ({}). It is tried again, and nothing is saved until then", file, e.toString());
+            }
+            unread = true;
             return;
         }
         int loaded = 0;
         int skipped = 0;
-        try (var in = Files.newBufferedReader(file)) {
+        try {
+            String text = new String(bytes, StandardCharsets.UTF_8);
             Properties props = new Properties();
-            props.load(in);
+            try {
+                props.load(new java.io.StringReader(text));
+            } catch (IllegalArgumentException e) { // then line by line: one broken row must not take the others down with it
+                props.clear();
+                for (String line : text.split("\\R")) {
+                    try {
+                        props.load(new java.io.StringReader(line));
+                    } catch (IllegalArgumentException broken) {
+                        skipped++;
+                    }
+                }
+            }
+            copyNeeded = !java.util.Arrays.equals(bytes, text.getBytes(StandardCharsets.UTF_8)); // not all of it is text
             for (String key : props.stringPropertyNames()) {
                 try {
                     PersistedState state = parse(key, props.getProperty(key));
@@ -85,16 +134,33 @@ final class PlayerStateStore implements AutoCloseable {
                         skipped++;
                         continue;
                     }
-                    states.put(UUID.fromString(key), state);
+                    // who joined before the file could be read: the default model was only put on them, anything else they chose
+                    copyNeeded |= state != states.merge(UUID.fromString(key), state,
+                            (known, stored) -> known.modelId == null || known.modelId.equals(defaultModel.get()) ? stored : known);
                     loaded++;
                 } catch (RuntimeException e) {
-                    // one broken row must not take the rest of the file down with it
                     skipped++;
                 }
             }
             logger.info("[OpenYSM] Loaded {} persisted player states{}", loaded, skipped > 0 ? " (" + skipped + " unreadable rows skipped)" : "");
+            copyNeeded |= skipped > 0;
         } catch (Exception e) {
-            logger.warn("[OpenYSM] Failed to load persisted player states: {}", e.getMessage());
+            copyNeeded = true;
+            logger.warn("[OpenYSM] Failed to load persisted player states: {}", e.toString());
+        }
+        try {
+            keepCopy();
+        } catch (IOException e) {
+            logger.warn("[OpenYSM] {} is damaged and cannot be copied ({}); nothing is saved until it can be", file, e.toString());
+        }
+    }
+
+    /** What could not be read is not written again, so it must stay somewhere. */
+    private void keepCopy() throws IOException {
+        if (copyNeeded) {
+            Path copy = DamagedFile.keep(file);
+            copyNeeded = false;
+            logger.warn("[OpenYSM] {} could not be read completely; it is kept as {}", file.getFileName(), copy.getFileName());
         }
     }
 
@@ -102,7 +168,7 @@ final class PlayerStateStore implements AutoCloseable {
         UUID.fromString(key);
         // -1 keeps trailing empty fields (older 2-field rows still parse fine)
         String[] parts = raw.split("\t", -1);
-        if (parts.length < 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
+        if (parts.length < 2 || parts[0].isEmpty()) { // an empty texture name is written by save(), too: the clients take the first one
             return null;
         }
         PersistedState s = new PersistedState();
@@ -126,11 +192,34 @@ final class PlayerStateStore implements AutoCloseable {
                 }
             }
         }
+        s.clientLocal = parts.length >= 6 && parts[5].equals("local");
         if (parts.length >= 5 && !parts[4].isEmpty()) {
             String expr = new String(Base64.getDecoder().decode(parts[4]), StandardCharsets.UTF_8);
             s.replaceExpressions(java.util.Arrays.asList(expr.split("\n")));
         }
         return s;
+    }
+
+    private boolean isBroughtBack() {
+        return missed && Files.exists(file) && !lookOfTheFile().equals(written);
+    }
+
+    private boolean isStillComing() {
+        try {
+            long age = System.currentTimeMillis() - Files.getLastModifiedTime(file).toMillis();
+            return age >= 0L && age < SETTLED_MILLIS;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private Object lookOfTheFile() {
+        try {
+            var now = Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class);
+            return java.util.Arrays.asList(now.size(), now.lastModifiedTime(), now.fileKey());
+        } catch (IOException e) {
+            return "";
+        }
     }
 
     private void flushQuietly() {
@@ -148,9 +237,16 @@ final class PlayerStateStore implements AutoCloseable {
 
     /** Writes the file now if anything changed since the last write. Safe to call from any thread. */
     synchronized void flushNow() throws IOException {
-        if (!dirty.compareAndSet(true, false)) {
+        if (unread || isBroughtBack() && (closing || !isStillComing())) {
+            load();
+        }
+        if (!unread && isBroughtBack() || !dirty.compareAndSet(true, false)) {
             return;
         }
+        if (unread) { // else the few players of now would take the place of all
+            throw new IOException("the states from before cannot be read yet");
+        }
+        keepCopy();
         Properties props = new Properties();
         int rows = 0;
         for (Map.Entry<UUID, PersistedState> e : states.entrySet()) {
@@ -177,7 +273,7 @@ final class PlayerStateStore implements AutoCloseable {
             String molangB64 = Base64.getEncoder().encodeToString(molang.toString().getBytes(StandardCharsets.UTF_8));
             String exprB64 = Base64.getEncoder().encodeToString(expr.toString().getBytes(StandardCharsets.UTF_8));
             props.setProperty(e.getKey().toString(),
-                    modelId + "\t" + textureId + "\t" + s.modelHashId + "\t" + molangB64 + "\t" + exprB64);
+                    modelId + "\t" + textureId + "\t" + s.modelHashId + "\t" + molangB64 + "\t" + exprB64 + (s.clientLocal ? "\tlocal" : ""));
             rows++;
         }
         Path parent = file.toAbsolutePath().getParent();
@@ -193,6 +289,7 @@ final class PlayerStateStore implements AutoCloseable {
         } catch (AtomicMoveNotSupportedException e) {
             Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
         }
+        written = missed ? lookOfTheFile() : null;
         lastWrittenRows = rows;
         writeCount++;
     }
@@ -200,6 +297,7 @@ final class PlayerStateStore implements AutoCloseable {
     @Override
     public void close() {
         writer.shutdown();
+        closing = true;
         try {
             flushNow();
         } catch (Throwable t) {

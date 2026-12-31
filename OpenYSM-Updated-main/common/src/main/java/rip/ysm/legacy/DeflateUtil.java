@@ -1,5 +1,7 @@
 package rip.ysm.legacy;
 
+import rip.ysm.zstd.ZstdUtil;
+
 import java.io.ByteArrayOutputStream;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
@@ -30,12 +32,21 @@ public final class DeflateUtil {
         final ByteArrayOutputStream stream = new ByteArrayOutputStream();
         final byte[] buf = new byte[1024];
         final Inflater inflater = new Inflater();
-        inflater.setInput(input, 0, input.length);
-        while (!inflater.finished()) {
-            final int resultLength = inflater.inflate(buf);
-            stream.write(buf, 0, resultLength);
+        try {
+            inflater.setInput(input, 0, input.length);
+            while (!inflater.finished()) {
+                final int resultLength = inflater.inflate(buf);
+                if (resultLength == 0 && !inflater.finished()) {
+                    throw new DataFormatException(inflater.needsDictionary() ? "a dictionary is needed" : "the data end too early");
+                }
+                if (stream.size() + (long) resultLength > ZstdUtil.MAX_UNPACKED) {
+                    throw new DataFormatException(input.length + " bytes unpack to more than " + ZstdUtil.MAX_UNPACKED);
+                }
+                stream.write(buf, 0, resultLength);
+            }
+        } finally {
+            inflater.end();
         }
-        inflater.end();
         return stream.toByteArray();
     }
 }

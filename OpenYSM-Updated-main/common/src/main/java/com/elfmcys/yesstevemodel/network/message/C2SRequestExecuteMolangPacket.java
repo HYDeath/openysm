@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.network.message;
 
+import com.elfmcys.yesstevemodel.network.ClientPacketGuard;
 import com.elfmcys.yesstevemodel.network.NetworkHandler;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.level.ServerPlayer;
@@ -34,7 +35,10 @@ public class C2SRequestExecuteMolangPacket {
 
     public static void handleOnServer(C2SRequestExecuteMolangPacket message, ServerPlayer sender) {
         Entity entity;
-        if (sender == null || !sender.isAlive() || (entity = sender.level().getEntity(message.entityId)) == null) {
+        if (sender == null || !ClientPacketGuard.allow(sender) || !sender.isAlive() || (entity = sender.level().getEntity(message.entityId)) == null) {
+            return;
+        }
+        if (message.animationName.length() > ClientPacketGuard.MAX_EXPRESSION_LENGTH || !ClientPacketGuard.mayControl(sender, entity)) {
             return;
         }
         NetworkHandler.sendToTrackingEntity(new S2CExecuteMolangPacket(message.entityId, message.animationName), entity);

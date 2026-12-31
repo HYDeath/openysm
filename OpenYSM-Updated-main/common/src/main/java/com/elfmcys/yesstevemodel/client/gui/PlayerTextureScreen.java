@@ -37,7 +37,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-public class PlayerTextureScreen extends Screen {
+public class PlayerTextureScreen extends Screen implements ShowsModels {
 
     private static final String HIDDEN_PREFIX = "——";
 
@@ -50,10 +50,6 @@ public class PlayerTextureScreen extends Screen {
     private static final float MIN_PITCH = -90.0f;
 
     private static final PlayerPreviewEntity[] texturePreviewHolders = new PlayerPreviewEntity[4];
-
-    private static final int LEFT_MOUSE_BUTTON = 0;
-
-    private static final int RIGHT_MOUSE_BUTTON = 1;
 
     public final PlayerPreviewEntity modelHolder;
 
@@ -124,6 +120,11 @@ public class PlayerTextureScreen extends Screen {
         this.animationKeys.sort((v0, v1) -> {
             return v0.compareTo(v1);
         });
+    }
+
+    @Override
+    public List<String> shownModels() {
+        return ShowsModels.of(this.modelId);
     }
 
     public TextureButton createTextureButton(int x, int y, PlayerPreviewEntity previewEntity, int textureIndex) {

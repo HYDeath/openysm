@@ -23,6 +23,7 @@ import net.minecraft.world.entity.Entity;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -50,6 +51,13 @@ public abstract class GeoEntity<T extends Entity> extends AnimatableEntity<T> {
 
     @Nullable
     private Future<AnimationEvent<?>> modelFuture;
+
+    /**
+     * Longest the render thread waits for this model's animation job. Drawing before the job is done shows a half-written
+     * pose (in tests: the whole model snapping to its rest pose for a frame), so this only guards against a stuck worker;
+     * a 100 ms cap still let one pop through during a 133 ms frame stall.
+     */
+    private static final long ASYNC_WAIT_MILLIS = 1000L;
 
     @Nullable
     private AnimationEvent<?> lastAsyncEvent;
@@ -115,6 +123,9 @@ public abstract class GeoEntity<T extends Entity> extends AnimatableEntity<T> {
     }
 
     public final void setModelId(String str) {
+        if (!Objects.equals(str, this.modelId)) {
+            getEvaluationContext().takeWaitingRemote(); // they were meant for the model before
+        }
         this.modelId = str;
         refreshModel();
     }
@@ -132,10 +143,14 @@ public abstract class GeoEntity<T extends Entity> extends AnimatableEntity<T> {
         });
         if (this.renderShape != null) {
             if ((this.renderShape.context != this.modelAssembly || this.renderShape.isDefault != this.loaded) && this.renderShape.isValid()) {
+                // A player out of sight gets their model here only when they are first drawn. The settings the server sent for it have
+                // been waiting since then, and the start of the new model would throw them away.
+                List<IValue> waiting = getEvaluationContext().takeWaitingRemote();
                 this.modelAssembly = this.renderShape.context;
                 this.loaded = this.renderShape.isDefault;
                 onModelLoaded(this.modelAssembly);
                 initAnimationControllers(getAnimationProcessor(), this.modelAssembly.getExpressionCache().getEvents());
+                waiting.forEach(this::executeRemoteExpression);
                 return;
             }
             return;
@@ -231,6 +246,11 @@ public abstract class GeoEntity<T extends Entity> extends AnimatableEntity<T> {
         });
     }
 
+    /** A worker moves this figure right now, or is about to. */
+    protected final boolean isAtWork() {
+        return this.modelFuture != null && !this.modelFuture.isDone();
+    }
+
     @Override
     @Nullable
     public AnimationEvent<?> processAnimationImpl(float partialTick, boolean isFirstPerson) {
@@ -253,16 +273,18 @@ public abstract class GeoEntity<T extends Entity> extends AnimatableEntity<T> {
         boolean missed = false;
         try {
             if (!future.isDone()) {
-                // A finished pose already exists. Waiting here stalls a 1000 FPS frame.
-                if (this.lastAsyncEvent != null) {
-                    missed = true;
-                    return this.lastAsyncEvent;
-                }
+                // The worker writes this model's bone arrays in place, and the caller draws from them right after this returns.
+                // Returning early used to draw a half-written pose: some bones new, some old, visibility/scale reset but not yet
+                // re-applied, so layers that are normally hidden or posed elsewhere (hair sheen, alternate parts) showed for a frame
+                // and the model flickered. The job started at the beginning of the frame, so the wait is the rest of one update at
+                // most; the cap only guards against a stuck worker.
+                missed = true;
+                YSMThreadPool.runIfWaiting(future); // behind other models in the queue: sooner done here than waited for
                 try {
-                    this.lastAsyncEvent = future.get(1L, TimeUnit.MILLISECONDS);
+                    this.lastAsyncEvent = future.get(ASYNC_WAIT_MILLIS, TimeUnit.MILLISECONDS);
                     this.modelFuture = null;
                 } catch (TimeoutException timeout) {
-                    missed = true;
+                    YesSteveModel.LOGGER.warn("[YSM] Animation update still running after {} ms; drawing the last pose", ASYNC_WAIT_MILLIS);
                     return this.lastAsyncEvent;
                 }
             } else {

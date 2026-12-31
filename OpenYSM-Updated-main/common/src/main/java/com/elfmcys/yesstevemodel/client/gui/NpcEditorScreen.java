@@ -40,7 +40,7 @@ import static com.elfmcys.yesstevemodel.client.gui.NpcUiKit.*;
  * <p>The wire protocol is unchanged: EDIT carries {@code model, texture, idle, click} and the click
  * action keeps its {@code RIGHT|/LEFT|/ANY|} prefix.</p>
  */
-public final class NpcEditorScreen extends Screen {
+public final class NpcEditorScreen extends Screen implements ShowsModels {
     @Nullable private static NpcEditorScreen openInstance;
     private static boolean permissionChecked, permissionGranted, pendingOpen;
     private static long openRequestedAt;
@@ -52,7 +52,7 @@ public final class NpcEditorScreen extends Screen {
             "fly", "elytra_fly");
 
     private enum Tab {
-        MODEL("模型与材质", "模型库"), IDLE("待机动作", "模型动作"), CLICK("点击动作", "模型动作"), GROUP("批量编辑", "设为所选 NPC 的待机动作");
+        MODEL("模型与材质", "模型库"), IDLE("待机动作", "模型动作"), CLICK("点击动作", "模型动作"), GROUP("批量编辑", "所选 NPC 的待机动作");
         final String label, listTitle;
         Tab(String label, String listTitle) { this.label = label; this.listTitle = listTitle; }
     }
@@ -90,11 +90,14 @@ public final class NpcEditorScreen extends Screen {
     private int focus = -1, npcScroll, choiceScroll, trigger;
     /** Scroll the NPC list to the focused NPC on the next frame (after create / copy). */
     private boolean revealFocus;
-    private String pendingFocusNote = "";
+    private final NpcPageLogic.Answers answers = new NpcPageLogic.Answers();
+    /** The model library or the wheel is open: answers of the server do not reach this page until it is back. */
+    private boolean elsewhere;
     private Tab tab = Tab.MODEL;
-    private String previewToken = "", loadingModel = "", animationModel = "", status = "", pendingFocus = "";
+    private String previewToken = "", loadingModel = "", animationModel = "", status = "";
     private String npcQuery = "", choiceQuery = "";
     private boolean filterDirty = true, confirmClose;
+    private int knownWords;
     private int statusColor = SUB;
     private EditBox npcSearch, choiceSearch;
     private FooterButton btnTrigger, btnApplyModel, btnUndoOne, btnUndoAll, btnSave, btnClose;
@@ -152,8 +155,9 @@ public final class NpcEditorScreen extends Screen {
         }
         if (editor == null) return;
         if (packet.isResult()) {
-            editor.setStatus(packet.getMessage(), packet.isOk() ? OK : ERROR);
-            if (nativeScreen != null) nativeScreen.onResult(packet.isOk(), packet.getMessage());
+            NpcPageLogic.Answers.Shown shown = editor.answers.answer(packet.isOk(), packet.getMessage());
+            editor.setStatus(shown.text(), shown.good() ? OK : ERROR);
+            if (nativeScreen != null) nativeScreen.onResult(packet.isOk(), shown);
             if (packet.isOk()) requestList();
         } else {
             editor.accept(packet.getEntries());
@@ -182,14 +186,13 @@ public final class NpcEditorScreen extends Screen {
             }
             drafts.add(updated);
         }
-        String want = !pendingFocus.isEmpty() && has(pendingFocus) ? pendingFocus : old;
-        if (want.equals(pendingFocus) && !pendingFocus.isEmpty()) {
-            pendingFocus = "";
+        String created = answers.arrived(this::has), want = created.isEmpty() ? old : created;
+        if (!created.isEmpty()) {
             // A just created / copied NPC must be visible in the list it is focused in.
             npcQuery = ""; npcScroll = 0; revealFocus = true;
             if (npcSearch != null) npcSearch.setValue("");
             // The server only answers "已保存"; say what happened and which NPC is now selected.
-            setStatus(pendingFocusNote + want, OK);
+            setStatus(answers.note() + want, OK);
         }
         focus = -1;
         for (int i = 0; i < drafts.size(); i++) if (drafts.get(i).name.equals(want)) focus = i;
@@ -199,7 +202,7 @@ public final class NpcEditorScreen extends Screen {
         if (first) setStatus(drafts.isEmpty() ? "还没有 NPC，点击「新建 NPC」创建第一个" : "已载入 " + drafts.size() + " 个 NPC", SUB);
     }
 
-    private boolean has(String name) {
+    boolean has(String name) {
         for (Draft d : drafts) if (d.name.equals(name)) return true;
         return false;
     }
@@ -240,6 +243,13 @@ public final class NpcEditorScreen extends Screen {
 
     @Override protected void init() {
         openInstance = this;
+        if (elsewhere) {
+            elsewhere = false;
+            if (answers.returned()) {
+                if (statusColor == INFO) setStatus("已重新读取列表；带 ● 的 NPC 还没有保存", SUB); // it still said "正在保存…"
+                requestList();
+            }
+        }
         models.clear(); models.addAll(ClientModelManager.getKnownModelIds()); models.sort(String.CASE_INSENSITIVE_ORDER); models.addFirst("");
         filterDirty = true;
         clearWidgets(); contextButtons.clear();
@@ -327,6 +337,7 @@ public final class NpcEditorScreen extends Screen {
             NetworkHandler.sendToServer(new C2SNpcEditorPacket(C2SNpcEditorPacket.NpcEditorOp.EDIT, d.name, d.model, d.texture, d.idle, d.click)); n++;
         }
         confirmClose = false;
+        if (n > 0) answers.sent(n);
         setStatus(n == 0 ? "没有未保存的修改" : "正在保存 " + n + " 个 NPC…", n == 0 ? SUB : INFO);
     }
 
@@ -355,7 +366,8 @@ public final class NpcEditorScreen extends Screen {
 
     private void submitNative(String npc, String key, String value) {
         boolean creates = key.equals("create") || key.equals("copy");
-        if (creates) { pendingFocus = value; pendingFocusNote = key.equals("copy") ? "已复制为 " : "已新建 NPC："; }
+        answers.sent(1);
+        if (creates) answers.await(value, key.equals("copy") ? "已复制为 " : "已新建 NPC：", has(value));
         // "create" names the new NPC; every other key targets the NPC the page was opened for.
         String target = key.equals("create") || npc.isBlank() ? value : npc;
         NetworkHandler.sendToServer(C2SNpcEditorPacket.configure(target, key, value));
@@ -364,6 +376,7 @@ public final class NpcEditorScreen extends Screen {
 
     private void openModelPicker() {
         Draft d = focused(); if (d == null) { setStatus("先在左侧选择一个 NPC，或点击「新建 NPC」", DIRTY); return; }
+        elsewhere = true;
         McClient.setScreen(Minecraft.getInstance(), new PlayerModelScreen(value -> {
             int split = value.indexOf('|');
             setModel(d, split < 0 ? value : value.substring(0, split), split < 0 ? "" : value.substring(split + 1));
@@ -393,6 +406,7 @@ public final class NpcEditorScreen extends Screen {
         Draft d = focused(); if (d == null) return;
         ModelAssembly a = preparePreview(d);
         if (a == null) { setStatus(d.model.isBlank() ? "先为这个 NPC 选择 YSM 模型" : "模型加载中，请稍候", DIRTY); return; }
+        elsewhere = true;
         McClient.setScreen(Minecraft.getInstance(), new ModernAnimationRouletteScreen(d.model, a, preview, this, this::chooseAnimation));
     }
 
@@ -461,8 +475,10 @@ public final class NpcEditorScreen extends Screen {
 
     private void refilter() {
         ensureAnimations();
-        if (!filterDirty) return;
+        if (!filterDirty && knownWords == ClientModelManager.knownWords()) return;
         filterDirty = false;
+        knownWords = ClientModelManager.knownWords();
+        if (!npcQuery.isBlank() || tab == Tab.MODEL && !choiceQuery.isBlank()) ClientModelManager.readMissingWords();
         String nq = npcQuery.trim().toLowerCase(Locale.ROOT), cq = choiceQuery.trim().toLowerCase(Locale.ROOT);
         visibleNpcs.clear();
         for (Draft d : drafts) {
@@ -478,6 +494,11 @@ public final class NpcEditorScreen extends Screen {
             String shown = tab == Tab.MODEL ? label(id) : animationLabel(id);
             if (cq.isEmpty() || id.toLowerCase(Locale.ROOT).contains(cq) || shown.toLowerCase(Locale.ROOT).contains(cq)) visibleChoices.add(id);
         }
+    }
+
+    @Override public List<String> shownModels() {
+        Draft d = focused();
+        return d == null ? List.of() : ShowsModels.of(d.model);
     }
 
     private ModelAssembly preparePreview(Draft d) {
@@ -498,7 +519,11 @@ public final class NpcEditorScreen extends Screen {
 
     private String label(String id) {
         if (id.isBlank()) return "不使用 YSM 模型";
-        return ClientModelManager.getModelContext(id).map(a -> a.getDisplayName(id)).orElse(id.substring(id.lastIndexOf('/') + 1));
+        return ClientModelManager.getModelContext(id).map(a -> a.getDisplayName(id)).orElseGet(() -> {
+            var words = ClientModelManager.wordsOf(id); // not loaded, but its name was read before
+            String name = words == null ? "" : words.name(Minecraft.getInstance().getLanguageManager().getSelected());
+            return name.isBlank() ? id.substring(id.lastIndexOf('/') + 1) : name;
+        });
     }
 
     private String animationLabel(String id) {
@@ -586,8 +611,8 @@ public final class NpcEditorScreen extends Screen {
         renderNpcList(g, l, mx, my);
         renderPreview(g, l, partial);
         renderChoices(g, l, mx, my);
-        text(g, font, status, 8, height - 38, width - 16, statusColor);
         super.extractRenderState(g, mx, my, partial);
+        status(g, font, status, 8, height - 38, width - 16, statusColor, mx, my);
     }
 
     private void renderHeader(GuiGraphicsExtractor g, int mx, int my) {
@@ -658,7 +683,7 @@ public final class NpcEditorScreen extends Screen {
             case MODEL -> label(d.model);
             case IDLE -> "待机动作：" + animationLabel(d.idle);
             case CLICK -> d.click.isBlank() ? "点击动作：无" : clickTrigger(d.click) + " → " + animationLabel(clickAnimation(d.click));
-            case GROUP -> "已选 " + selectedCount() + " 个 · 右侧动作将设为它们的待机动作";
+            case GROUP -> "已选 " + selectedCount() + " 个 · 右侧选待机动作";
         };
         text(g, font, detail, x, y + 11, w, d.model.isBlank() && tab == Tab.MODEL ? MUTED : OK);
 

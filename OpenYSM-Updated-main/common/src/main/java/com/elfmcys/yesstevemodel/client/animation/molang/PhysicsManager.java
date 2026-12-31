@@ -8,6 +8,9 @@ public class PhysicsManager {
 
     private final Int2ReferenceOpenHashMap<IPhysics> physicsValues = new Int2ReferenceOpenHashMap<>(16);
 
+    /** The models checked use up to 24. */
+    private static final int MAX_ENTRIES = 256;
+
     private float lastRenderTicks = 0.0f;
 
     public void update(float renderTicks) {
@@ -23,7 +26,9 @@ public class PhysicsManager {
     }
 
     public void put(int key, IPhysics physics) {
-        this.physicsValues.put(key, physics);
+        if (this.physicsValues.size() < MAX_ENTRIES || this.physicsValues.containsKey(key)) {
+            this.physicsValues.put(key, physics);
+        }
     }
 
     @Nullable

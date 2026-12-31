@@ -11,6 +11,8 @@ import java.util.Map;
 
 public class YSMBinaryDeserializer implements AutoCloseable{
 
+    private long parts;
+
     private final YSMByteBuf reader;
     private final int format;
     private final RawYsmModel model;
@@ -92,7 +94,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         reader.skipBytes(unknownNeedSkipBytes);
 
         List<RawYsmModel.RawGeometry> tempModels = new ArrayList<>();
-        int modelCount = reader.readVarInt();
+        int modelCount = count(1);
         for (int i = 0; i < modelCount; ++i) {
             int modelId = reader.readVarInt(); // 棄用或僅作為內部ID
             int unknownMustBeOneFlag = reader.readVarInt();
@@ -104,7 +106,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         assignMainModels(tempModels);
 
         Map<Integer, RawYsmModel.RawAnimationFile> tempAnims = new HashMap<>();
-        int animationBlobCount = reader.readVarInt();
+        int animationBlobCount = count(1);
         for (int i = 0; i < animationBlobCount; ++i) {
             int animationId = reader.readVarInt();
             int unknownPadding = reader.readVarInt();
@@ -128,7 +130,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         }
 
         List<RawYsmModel.RawTexture> tempTextures = new ArrayList<>();
-        int customTextureCount = reader.readVarInt();
+        int customTextureCount = count(1);
         for (int i = 0; i < customTextureCount; ++i) {
             RawYsmModel.RawTexture tex = new RawYsmModel.RawTexture();
             tex.name = reader.readString();
@@ -151,7 +153,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         }
 
         // Tables回填Hash
-        int modelTableSize = reader.readVarInt();
+        int modelTableSize = count(1);
         for (int i = 0; i < modelTableSize; ++i) {
             int modelId = reader.readVarInt();
             String modelHash = reader.readString();
@@ -161,13 +163,13 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             }
         }
 
-        int animationTableSize = reader.readVarInt();
+        int animationTableSize = count(1);
         for (int i = 0; i < animationTableSize; ++i) {
             int animationId = reader.readVarInt();
             tempAnims.get(animationId).fileHash = reader.readString();
         }
 
-        int textureTableSize = reader.readVarInt();
+        int textureTableSize = count(1);
         for (int i = 0; i < textureTableSize; ++i) {
             String textureName = reader.readString();
             String textureHash = reader.readString();
@@ -184,7 +186,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         reader.skipBytes(unknownNeedSkipBytes);
 
         List<RawYsmModel.RawGeometry> tempModels = new ArrayList<>();
-        int modelCount = reader.readVarInt();
+        int modelCount = count(1);
         for (int i = 0; i < modelCount; ++i) {
             int modelId = reader.readVarInt();
             int unknownPadding = reader.readVarInt();
@@ -197,7 +199,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         assignMainModels(tempModels); //TODO
 
         Map<Integer, RawYsmModel.RawAnimationFile> tempAnims = new HashMap<>();
-        int animationBlobCount = reader.readVarInt();
+        int animationBlobCount = count(1);
         for (int i = 0; i < animationBlobCount; ++i) {
             int animationId = reader.readVarInt();
             int unknownPadding = reader.readVarInt();
@@ -222,7 +224,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
 
         if (format > 9) {
             parseAnimationControllers(model.mainEntity.animationControllerFiles, false);
-            int animationControllerTableSize = reader.readVarInt();
+            int animationControllerTableSize = count(1);
             for (int i = 0; i < animationControllerTableSize; ++i) {
                 String controllerName = reader.readString();
                 String controllerHash = reader.readString();
@@ -235,7 +237,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             }
         }
 
-        int customTextureCount = reader.readVarInt();
+        int customTextureCount = count(1);
         for (int i = 0; i < customTextureCount; ++i) {
             RawYsmModel.RawTexture tex = new RawYsmModel.RawTexture();
             tex.name = reader.readString();
@@ -244,7 +246,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             tex.height = reader.readVarInt();
             tex.imageFormat = -1; // RGBA
 
-            int subTextureSize = reader.readVarInt();
+            int subTextureSize = count(1);
             for (int j = 0; j < subTextureSize; ++j) {
                 RawYsmModel.RawTexture.SubTexture sub = new RawYsmModel.RawTexture.SubTexture();
                 sub.specularType = reader.readVarInt();
@@ -265,7 +267,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
 
         if (format > 9) {
             parseSoundFiles();
-            int soundTableCount = reader.readVarInt();
+            int soundTableCount = count(1);
             for (int i = 0; i < soundTableCount; ++i) {
                 String soundName = reader.readString();
                 String soundHash = reader.readString();
@@ -275,7 +277,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         }
 
         List<RawYsmModel.RawImage> tempAvatars = new ArrayList<>();
-        int extraTextureCount = reader.readVarInt();
+        int extraTextureCount = count(1);
         for (int i = 0; i < extraTextureCount; ++i) {
             RawYsmModel.RawImage avatar = new RawYsmModel.RawImage();
             avatar.name = reader.readString();
@@ -287,7 +289,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         }
 
         // Tables回填Hash
-        int modelTableSize = reader.readVarInt();
+        int modelTableSize = count(1);
         for (int i = 0; i < modelTableSize; ++i) {
             int modelId = reader.readVarInt();
             String modelHash = reader.readString();
@@ -297,7 +299,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             }
         }
 
-        int animationTableSize = reader.readVarInt();
+        int animationTableSize = count(1);
         for (int i = 0; i < animationTableSize; ++i) {
             int animationId = reader.readVarInt();
             String animationHash = reader.readString();
@@ -308,7 +310,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             tempAnims.get(animationId).fileHash = animationHash;
         }
 
-        int textureTableSize = reader.readVarInt();
+        int textureTableSize = count(1);
         for (int i = 0; i < textureTableSize; ++i) {
             String textureName = reader.readString();
             String textureHash = reader.readString();
@@ -316,7 +318,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             if (tex != null) {
                 tex.hash = textureHash;
             }
-            int subTextureSize = reader.readVarInt();
+            int subTextureSize = count(1);
             for (int j = 0; j < subTextureSize; ++j) {
                 int specularType = reader.readVarInt();
                 String specialImageHash = reader.readString();
@@ -356,23 +358,23 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         parseLanguageFiles();
 
         if (format < 26) {
-            int subEntityTotalCount = reader.readVarInt();
+            int subEntityTotalCount = count(1);
             for (int i = 0; i < subEntityTotalCount; ++i) {
                 parseSubEntity(model.vehicles, "SubEntity", i);
             }
             int footerFlag = reader.readVarInt(); // always 00
         } else {
-            int vehiclesTotalCount = reader.readVarInt();
+            int vehiclesTotalCount = count(1);
             for (int i = 0; i < vehiclesTotalCount; ++i) parseSubEntity(model.vehicles, "Vehicle", i);
 
-            int projectilesTotalCount = reader.readVarInt();
+            int projectilesTotalCount = count(1);
             for (int i = 0; i < projectilesTotalCount; ++i) parseSubEntity(model.projectiles, "Projectile", i);
         }
 
         int unknownEntityFlag = reader.readVarInt();
         if (unknownEntityFlag != 1) throw new RuntimeException("Expected 1 after SubEntities");
 
-        int animationCount = reader.readVarInt();
+        int animationCount = count(1);
         for (int i = 0; i < animationCount; ++i) {
             int type = reader.readVarInt();
             String hash = reader.readString();
@@ -390,7 +392,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
 
         parseTextureFiles(model.mainEntity.textures);
 
-        int modelTotalCount = reader.readVarInt();
+        int modelTotalCount = count(1);
         List<RawYsmModel.RawGeometry> tempMainModels = new ArrayList<>();
         for (int i = 0; i < modelTotalCount; ++i) {
             int modelType = reader.readVarInt();
@@ -415,7 +417,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         } else {
             subEntity.identifier = categoryName + "_" + index; // >=26沒有Header Name
         }
-        int animationCount = reader.readVarInt();
+        int animationCount = count(1);
         for (int i = 0; i < animationCount; ++i) {
             String hash = reader.readString();
             RawYsmModel.RawAnimationFile rawAnimationFile = parseAnimations();
@@ -440,7 +442,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         subEntity.textures.put(baseTex.name, baseTex);
 
         // Sub Textures
-        int subTextureSize = reader.readVarInt();
+        int subTextureSize = count(1);
         for (int i = 0; i < subTextureSize; ++i) {
             RawYsmModel.RawTexture.SubTexture subTex = new RawYsmModel.RawTexture.SubTexture();
             subTex.specularType = reader.readVarInt();
@@ -462,7 +464,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         if (format > 26) {
             // format>26 尾部是 match id 个数加若干字符串。个数为 1 时和旧的「读一个名字」
             // 占用同样的字节；#arrows / 羊驼这类会带多个 id，只读一个会把后面的流读偏。
-            int matchIdSize = reader.readVarInt();
+            int matchIdSize = count(1);
             subEntity.matchIds = new String[matchIdSize];
             for (int j = 0; j < matchIdSize; j++) {
                 subEntity.matchIds[j] = reader.readString();
@@ -478,15 +480,15 @@ public class YSMBinaryDeserializer implements AutoCloseable{
     private RawYsmModel.RawGeometry parseModels() {
         RawYsmModel.RawGeometry geo = new RawYsmModel.RawGeometry();
 
-        int boneCount = reader.readVarInt();
+        int boneCount = count(1);
         for (int i = 0; i < boneCount; i++) {
             RawYsmModel.RawBone bone = new RawYsmModel.RawBone();
             bone.parentName = reader.readString();
-            int cubeCount = reader.readVarInt();
+            int cubeCount = count(1);
 
             for (int j = 0; j < cubeCount; j++) {
                 RawYsmModel.RawCube cube = new RawYsmModel.RawCube();
-                int faceCount = reader.readVarInt();
+                int faceCount = count(1);
                 for (int k = 0; k < faceCount; k++) {
                     RawYsmModel.RawFace face = new RawYsmModel.RawFace();
                     face.normal = readVector3D(); // normal
@@ -522,7 +524,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         geo.visibleBoundsHeight = reader.readFloat();
         geo.visibleBoundsWidth = reader.readFloat();
 
-        int visibleBoundsOffsetSize = reader.readVarInt();
+        int visibleBoundsOffsetSize = count(4);
         geo.visibleBoundsOffset = new float[visibleBoundsOffsetSize];
         for (int i = 0; i < visibleBoundsOffsetSize; i++) {
             geo.visibleBoundsOffset[i] = reader.readFloat();
@@ -557,12 +559,12 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             model.metadata.licenseType = reader.readString();
             model.metadata.licenseDescription = reader.readString();
 
-            int authorsCount = reader.readVarInt();
+            int authorsCount = count(1);
             for (int i = 0; i < authorsCount; i++) {
                 RawYsmModel.RawMetadata.Author author = new RawYsmModel.RawMetadata.Author();
                 author.name = reader.readString();
                 author.role = reader.readString();
-                int contactsCount = reader.readVarInt();
+                int contactsCount = count(1);
                 for (int j = 0; j < contactsCount; j++) {
                     author.contacts.put(reader.readString(), reader.readString());
                 }
@@ -570,7 +572,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
                 model.metadata.authors.add(author);
             }
 
-            int linksCount = reader.readVarInt();
+            int linksCount = count(1);
             for (int i = 0; i < linksCount; i++) {
                 model.metadata.links.put(reader.readString(), reader.readString());
             }
@@ -581,7 +583,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         model.properties.widthScale = reader.readFloat();
         model.properties.heightScale = reader.readFloat();
 
-        int extraAnimationsCount = reader.readVarInt();
+        int extraAnimationsCount = count(1);
         for (int i = 0; i < extraAnimationsCount; i++) {
             try {
                 model.properties.extraAnimations.put(reader.readString(), reader.readString());
@@ -591,14 +593,14 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         }
 
         if (format > 9) {
-            int extraAnimationButtonsCount = reader.readVarInt();
+            int extraAnimationButtonsCount = count(1);
             for (int i = 0; i < extraAnimationButtonsCount; i++) {
                 RawYsmModel.ExtraAnimationButton btn = new RawYsmModel.ExtraAnimationButton();
                 btn.id = reader.readString();
                 btn.name = reader.readString();
                 reader.readVarInt(); // buttonPadding
 
-                int configurationFormsCount = reader.readVarInt();
+                int configurationFormsCount = count(1);
                 for (int j = 0; j < configurationFormsCount; j++) {
                     RawYsmModel.ConfigForm form = new RawYsmModel.ConfigForm();
                     form.type = reader.readString();
@@ -608,7 +610,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
                     form.step = reader.readFloat();
                     form.min = reader.readFloat();
                     form.max = reader.readFloat();
-                    int labelsSize = reader.readVarInt();
+                    int labelsSize = count(1);
                     for (int l = 0; l < labelsSize; l++) {
                         form.labels.put(reader.readString(), reader.readString());
                     }
@@ -617,11 +619,11 @@ public class YSMBinaryDeserializer implements AutoCloseable{
                 model.properties.extraAnimationButtons.add(btn);
             }
 
-            int extraAnimationClassifyCount = reader.readVarInt();
+            int extraAnimationClassifyCount = count(1);
             for (int i = 0; i < extraAnimationClassifyCount; i++) {
                 RawYsmModel.ExtraAnimationClassify classify = new RawYsmModel.ExtraAnimationClassify();
                 classify.id = reader.readString();
-                int classificationExtrasCount = reader.readVarInt();
+                int classificationExtrasCount = count(1);
                 for (int j = 0; j < classificationExtrasCount; j++) {
                     classify.extras.put(reader.readString(), reader.readString());
                 }
@@ -651,7 +653,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             model.properties.guiForeground = reader.readString();
             model.properties.guiBackground = reader.readString();
 
-            int avatarsCount = reader.readVarInt();
+            int avatarsCount = count(1);
             for (int i = 0; i < avatarsCount; i++) {
                 RawYsmModel.RawImage avatar = new RawYsmModel.RawImage();
                 avatar.name = reader.readString();
@@ -671,7 +673,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
 
         if (format <= 15) return;
 
-        int backgroundImagesCount = reader.readVarInt();
+        int backgroundImagesCount = count(1);
         for (int i = 0; i < backgroundImagesCount; i++) {
             RawYsmModel.RawImage bg = new RawYsmModel.RawImage();
             bg.name = reader.readString();
@@ -687,11 +689,11 @@ public class YSMBinaryDeserializer implements AutoCloseable{
     private void parseLegacyYSMInfo() {
         model.metadata.name = reader.readString();
         model.metadata.tips = reader.readString();
-        int extraAnimationsCount = reader.readVarInt();
+        int extraAnimationsCount = count(1);
         for (int i = 0; i < extraAnimationsCount; i++) {
             reader.readString(); // extra animation name
         }
-        int authorsCount = reader.readVarInt();
+        int authorsCount = count(1);
         for (int i = 0; i < authorsCount; i++) {
             RawYsmModel.RawMetadata.Author author = new RawYsmModel.RawMetadata.Author();
             author.name = reader.readString();
@@ -704,7 +706,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
     private RawYsmModel.RawAnimationFile parseAnimations() {
         RawYsmModel.RawAnimationFile animFile = new RawYsmModel.RawAnimationFile();
 
-        int animationCount = reader.readVarInt();
+        int animationCount = count(1);
         for (int animIndex = 0; animIndex < animationCount; ++animIndex) {
             RawYsmModel.RawAnimation anim = new RawYsmModel.RawAnimation();
             anim.name = reader.readString();
@@ -714,7 +716,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             if (format > 9) {
                 anim.unkInt1 = reader.readVarInt();
                 anim.unkInt2 = reader.readVarInt();
-                int blendWeightMolangCount = reader.readVarInt();
+                int blendWeightMolangCount = count(1);
                 for (int i = 0; i < blendWeightMolangCount; i++) {
                     // 1 = float
                     // 2 = string
@@ -729,7 +731,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
                 anim.unkInt4 = reader.readVarInt();
             }
 
-            int boneCount = reader.readVarInt();
+            int boneCount = count(1);
             for (int i = 0; i < boneCount; ++i) {
                 RawYsmModel.RawBoneAnimation ba = new RawYsmModel.RawBoneAnimation();
                 ba.boneName = reader.readString();
@@ -740,10 +742,10 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             }
 
             // Timeline
-            int timelineEventGroupsCount = reader.readVarInt();
+            int timelineEventGroupsCount = count(1);
             for (int i = 0; i < timelineEventGroupsCount; ++i) {
                 RawYsmModel.RawTimelineEvent event = new RawYsmModel.RawTimelineEvent();
-                int timelineEventsCount = reader.readVarInt();
+                int timelineEventsCount = count(1);
                 for (int j = 0; j < timelineEventsCount; ++j) {
                     event.events.add(reader.readString());
                 }
@@ -753,7 +755,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
 
             // Effects
             if (format > 9) {
-                int soundEffectsCount = reader.readVarInt();
+                int soundEffectsCount = count(1);
                 for (int i = 0; i < soundEffectsCount; i++) {
                     RawYsmModel.RawSoundEffect sfx = new RawYsmModel.RawSoundEffect();
                     sfx.effectName = reader.readString();
@@ -768,7 +770,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
     }
 
     private void parseChannel(List<RawYsmModel.RawKeyframe> channel) {
-        int keyframeCount = reader.readVarInt();
+        int keyframeCount = count(1);
         if (keyframeCount == 0) return;
 
         for (int i = 0; i < keyframeCount; i++) {
@@ -809,7 +811,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
     }
 
     private void parseAnimationControllers(List<RawYsmModel.RawAnimationControllerFile> targetList, boolean readName) {
-        int controllerCount = reader.readVarInt();
+        int controllerCount = count(1);
         for (int i = 0; i < controllerCount; i++) {
             RawYsmModel.RawAnimationControllerFile file = new RawYsmModel.RawAnimationControllerFile();
 
@@ -827,34 +829,34 @@ public class YSMBinaryDeserializer implements AutoCloseable{
     }
 
     private void parseAnimationControllerBody(Map<String, RawYsmModel.RawAnimationController> targetMap) {
-        int animationCount = reader.readVarInt();
+        int animationCount = count(1);
         for (int animIndex = 0; animIndex < animationCount; ++animIndex) {
             RawYsmModel.RawAnimationController entry = new RawYsmModel.RawAnimationController();
             entry.animationName = reader.readString();
             entry.initialState = reader.readString();
 
-            int statesCount = reader.readVarInt();
+            int statesCount = count(1);
             for (int s = 0; s < statesCount; s++) {
                 RawYsmModel.RawControllerState state = new RawYsmModel.RawControllerState();
                 state.name = reader.readString();
 
                 // animations
-                int animationsSize = reader.readVarInt();
+                int animationsSize = count(1);
                 for (int j = 0; j < animationsSize; j++) {
                     state.animations.put(reader.readString(), reader.readString());
                 }
                 // transitions
-                int transitionsSize = reader.readVarInt();
+                int transitionsSize = count(1);
                 for (int j = 0; j < transitionsSize; j++) {
                     state.transitions.put(reader.readString(), reader.readString());
                 }
                 // on_entry
-                int onEntryCount = reader.readVarInt();
+                int onEntryCount = count(1);
                 for (int j = 0; j < onEntryCount; j++) {
                     state.onEntry.add(reader.readString());
                 }
                 // on_exit
-                int onExitCount = reader.readVarInt();
+                int onExitCount = count(1);
                 for (int j = 0; j < onExitCount; j++) {
                     state.onExit.add(reader.readString());
                 }
@@ -862,7 +864,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
                 if (reader.readVarInt() != 0) {
                     state.blendTransitionValue = reader.readFloat();
                 } else {
-                    int blendTransitionsCount = reader.readVarInt();
+                    int blendTransitionsCount = count(1);
                     for (int j = 0; j < blendTransitionsCount; j++) {
                         state.blendTransitions.put(reader.readFloat(), reader.readFloat());
                     }
@@ -870,7 +872,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
                 state.blendViaShortestPath = reader.readVarInt() != 0;
                 // sound_effects (format > 26)
                 if (format > 26) {
-                    int soundEffectsCount = reader.readVarInt();
+                    int soundEffectsCount = count(1);
                     for (int j = 0; j < soundEffectsCount; j++) {
                         state.soundEffects.add(reader.readString());
                     }
@@ -882,7 +884,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
     }
 
     private void parseSoundFiles() {
-        int soundCount = reader.readVarInt();
+        int soundCount = count(1);
         for (int i = 0; i < soundCount; i++) {
             String soundName = reader.readString();
             String hash = "";
@@ -895,7 +897,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
     }
 
     private void parseFunctionFiles() {
-        int functionCount = reader.readVarInt();
+        int functionCount = count(1);
         for (int i = 0; i < functionCount; i++) {
             String functionName = reader.readString();
             String hash = reader.readString();
@@ -905,11 +907,11 @@ public class YSMBinaryDeserializer implements AutoCloseable{
     }
 
     private void parseLanguageFiles() {
-        int languageCount = reader.readVarInt();
+        int languageCount = count(1);
         for (int i = 0; i < languageCount; i++) {
             String languageName = reader.readString();
             String hash = reader.readString();
-            int nodesCount = reader.readVarInt();
+            int nodesCount = count(1);
             Map<String, String> langMap = new java.util.LinkedHashMap<>();
             for (int j = 0; j < nodesCount; j++) {
                 langMap.put(reader.readString(), reader.readString());
@@ -919,7 +921,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
     }
 
     private void parseTextureFiles(Map<String, RawYsmModel.RawTexture> targetMap) {
-        int textureCount = reader.readVarInt();
+        int textureCount = count(1);
         for (int i = 0; i < textureCount; i++) {
             RawYsmModel.RawTexture tex = new RawYsmModel.RawTexture();
             tex.name = reader.readString();
@@ -930,7 +932,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             tex.imageFormat = reader.readVarInt();
             tex.unknownFlag = reader.readVarInt();
 
-            int subTextureSize = reader.readVarInt();
+            int subTextureSize = count(1);
             for (int j = 0; j < subTextureSize; j++) {
                 RawYsmModel.RawTexture.SubTexture subTex = new RawYsmModel.RawTexture.SubTexture();
                 subTex.specularType = reader.readVarInt();
@@ -951,6 +953,20 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         String imageHash = reader.readString();
         byte[] imageData = reader.readByteArray();
         return new SpecialImageResult(imageHash, imageData);
+    }
+
+    /** The length of a list: never more than the bytes that are left can hold, and all lists together are limited. */
+    private int count(int bytesEach) {
+        int count = reader.readVarInt();
+        int left = reader.getRawBuf().readableBytes();
+        if (count < 0 || count > left / bytesEach) {
+            throw new ModelLimits.RefusedException("a list of " + count + " entries with " + left + " bytes left");
+        }
+        parts += count;
+        if (parts > ModelLimits.MAX_PARTS) {
+            throw new ModelLimits.RefusedException("more than " + ModelLimits.MAX_PARTS + " parts");
+        }
+        return count;
     }
 
     private float[] readVector3D() {

@@ -24,8 +24,9 @@ class JoinStormTest {
         assertEquals(0, report.actionClears(), "joining must never tell a client to clear its action");
         assertTrue(report.companionRequests() <= 3, "the backend is asked for every entity id only now and then, was " + report.companionRequests());
         for (int k = 1; k < report.perJoin().length; k++) {
-            assertTrue(report.perJoin()[k] <= 8 * k + 20,
-                    "join #" + k + " sent " + report.perJoin()[k] + " packets, more than the linear bound " + (8 * k + 20));
+            // every player here has 3 stored settings, and the others are sent them twice, see scheduleSettings
+            assertTrue(report.perJoin()[k] <= 11 * k + 20,
+                    "join #" + k + " sent " + report.perJoin()[k] + " packets, more than the linear bound " + (11 * k + 20));
         }
     }
 

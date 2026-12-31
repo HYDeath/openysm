@@ -20,6 +20,18 @@ dependencies {
     // Vendored OpenYSM core (com.elfmcys.yesstevemodel.*, rip.ysm.security.*, rip.ysm.algorithms.*).
     // Bundled (implementation) because this Folia server does not provide these classes at runtime.
     implementation files('libs/openysm-core.jar')
+
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testImplementation 'io.papermc.paper:paper-api:26.1.2.build.64-stable'
+    testImplementation 'io.netty:netty-buffer:4.2.7.Final'
+    testImplementation 'io.netty:netty-transport:4.2.7.Final'
+    testImplementation 'com.google.code.gson:gson:2.13.2'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
 }
 
 tasks.withType(JavaCompile).configureEach {

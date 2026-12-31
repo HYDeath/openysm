@@ -13,6 +13,7 @@ import org.joml.Vector2f;
 import org.joml.Vector3f;
 import rip.ysm.gpu.GpuRenderPath;
 
+import java.lang.ref.Cleaner;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.List;
@@ -148,6 +149,10 @@ public class GeoModel {
 
     public long nativeModelHandle = 0;
 
+    private static final Cleaner NATIVE_MEMORY = Cleaner.create();
+
+    private Cleaner.Cleanable nativeMemory;
+
     public long gpuMeshHandle = 0;
 
     public static native long nInitModelCache(ByteBuffer buffer);
@@ -223,13 +228,18 @@ public class GeoModel {
         }
 
         buffer.position(0);
-        this.nativeModelHandle = nInitModelCache(buffer);
+        long handle = nInitModelCache(buffer);
+        this.nativeModelHandle = handle;
+        if (handle != 0) {
+            // Also for a model that nobody lets go of by hand: parsed and never shown, or replaced by a newer one.
+            this.nativeMemory = NATIVE_MEMORY.register(this, () -> nDestroyModelCache(handle));
+        }
     }
 
     public void freeNativeCache() {
         if (nativeModelHandle != 0) {
-            nDestroyModelCache(nativeModelHandle);
             nativeModelHandle = 0;
+            nativeMemory.clean();
         }
         if (gpuMeshHandle != 0) {
             GpuRenderPath.disposeMesh(this);

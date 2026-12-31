@@ -33,6 +33,10 @@ public final class YsmPerf {
     private static int asyncSamples;
     private static int asyncMisses;
     private static int hookEntities;
+    private static long poses;
+    private static long posesReused;
+    private static long bonesRebuilt;
+    private static long bonesTotal;
     private static long lastGcCount = -1L;
     private static long lastGcTime = -1L;
     private static long lastAlloc = -1L;
@@ -157,6 +161,22 @@ public final class YsmPerf {
         }
     }
 
+    public static boolean isEnabled() {
+        return enabled;
+    }
+
+    /** One model pose taken from its cache: how many of its bones had to be rebuilt this frame. */
+    public static void addPose(int rebuilt, int bones) {
+        if (enabled) {
+            poses++;
+            if (rebuilt == 0) {
+                posesReused++;
+            }
+            bonesRebuilt += rebuilt;
+            bonesTotal += bones;
+        }
+    }
+
     public static void asyncSample(boolean missed) {
         if (!enabled) {
             return;
@@ -176,7 +196,7 @@ public final class YsmPerf {
         long gcMsDelta = lastGcTime < 0L ? 0L : gcMs - lastGcTime;
         FrameStats stats = frameStats();
         YesSteveModel.LOGGER.info(
-                "[YSM] perf fps={} skin={}ms replay={}ms player={}ms tick={}ms wait={}ms hook={}ms verts={} asyncMiss={}/{} hookEntities={} gc=+{} gcMs=+{} frameAvg={}ms frameMax={}ms frameP99={}ms spikes={} allocMB={} playerMB={} replayMB={}",
+                "[YSM] perf fps={} skin={}ms replay={}ms player={}ms tick={}ms wait={}ms hook={}ms verts={} asyncMiss={}/{} hookEntities={} gc=+{} gcMs=+{} frameAvg={}ms frameMax={}ms frameP99={}ms spikes={} allocMB={} playerMB={} replayMB={} poses={} poseReuse={}% bonesRebuilt={}%",
                 Math.round(counted / seconds),
                 millisPerFrame(skinNs, counted),
                 millisPerFrame(replayNs, counted),
@@ -196,7 +216,10 @@ public final class YsmPerf {
                 stats.spikes,
                 megabytesPerSecond(allocBytes, seconds),
                 megabytesPerSecond(playerBytes, seconds),
-                megabytesPerSecond(replayBytes, seconds)
+                megabytesPerSecond(replayBytes, seconds),
+                String.format(Locale.ROOT, "%.1f", poses / (double) counted),
+                poses == 0L ? 0L : posesReused * 100L / poses,
+                bonesTotal == 0L ? 0L : bonesRebuilt * 100L / bonesTotal
         );
         windowStart = now;
         frames = 0;
@@ -210,6 +233,10 @@ public final class YsmPerf {
         asyncSamples = 0;
         asyncMisses = 0;
         hookEntities = 0;
+        poses = 0L;
+        posesReused = 0L;
+        bonesRebuilt = 0L;
+        bonesTotal = 0L;
         allocBytes = 0L;
         playerBytes = 0L;
         replayBytes = 0L;

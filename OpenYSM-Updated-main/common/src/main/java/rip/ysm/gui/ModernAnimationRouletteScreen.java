@@ -4,6 +4,7 @@ import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.capability.PlayerCapability;
 import com.elfmcys.yesstevemodel.client.event.AnimationLockEvent;
 import com.elfmcys.yesstevemodel.client.gui.ModelMetadataPresenter;
+import com.elfmcys.yesstevemodel.client.gui.ShowsModels;
 import com.elfmcys.yesstevemodel.client.gui.custom.ExtraAnimationButtons;
 import com.elfmcys.yesstevemodel.client.input.AnimationRouletteKey;
 import com.elfmcys.yesstevemodel.client.input.ExtraAnimationKey;
@@ -15,9 +16,6 @@ import com.elfmcys.yesstevemodel.network.NetworkHandler;
 import com.elfmcys.yesstevemodel.network.message.C2SPlayAnimationPacket;
 import com.elfmcys.yesstevemodel.util.data.OrderedStringMap;
 import com.google.common.collect.Lists;
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
-import com.mojang.blaze3d.systems.RenderSystem;
-import org.lwjgl.opengl.GL11;
 import rip.ysm.compat.mc.McClient;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.KeyMapping;
@@ -42,7 +40,6 @@ import org.jetbrains.annotations.Nullable;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.commons.lang3.tuple.Pair;
 import rip.ysm.api.client.KeyMappingFactory;
-import rip.ysm.gpu.BlurStack;
 import rip.ysm.gpu.Pie;
 
 import java.util.LinkedList;
@@ -50,7 +47,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 
-public class ModernAnimationRouletteScreen extends Screen {
+public class ModernAnimationRouletteScreen extends Screen implements ShowsModels {
 
     private static final Identifier settingsIcon = Identifier.fromNamespaceAndPath(YesSteveModel.MOD_ID, "texture/settings.png");
     private static final Identifier lockIcon = Identifier.fromNamespaceAndPath(YesSteveModel.MOD_ID, "texture/lock.png");
@@ -131,9 +128,14 @@ public class ModernAnimationRouletteScreen extends Screen {
         return -Pie.tau / 16.0f;
     }
 
+    /** Only the option "BlurGui" decides here. The game itself would blur the world behind every page, and switching the option off changed nothing. */
+    @Override
+    protected void extractBlurredBackground(GuiGraphicsExtractor g) {
+    }
+
     @Override
     public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
-        if (GeneralConfig.BLUR_GUI != null && GeneralConfig.BLUR_GUI.get()) collectAndFlushBlur(g);
+        if (GeneralConfig.BLUR_GUI != null && GeneralConfig.BLUR_GUI.get()) McClient.blurBackdrop(g);
 
         updateHover(mouseX, mouseY);
         renderSlices(g);
@@ -143,22 +145,6 @@ public class ModernAnimationRouletteScreen extends Screen {
         renderPathAndPage(g, mouseX, mouseY);
 
         super.extractRenderState(g, mouseX, mouseY, partialTick);
-    }
-
-    private void collectAndFlushBlur(GuiGraphicsExtractor g) {
-        float sliceSpan = Pie.tau / 8.0f;
-        for (int i = 0; i < 8; i++) {
-            int absoluteIdx = i + page() * 8;
-            if (absoluteIdx >= currentProperties.size()) continue;
-            float start = sliceStartOffset() + i * sliceSpan + 0.02f;
-            float end = sliceStartOffset() + (i + 1) * sliceSpan - 0.02f;
-            BlurStack.pushBlurPie(centerX, centerY, 22.0f, 100.0f, start, end, 20.0f);
-        }
-        if (pageCount() > 1) {
-            BlurStack.pushBlurPie(centerX - 128.0f, centerY, 0.0f, 16.0f, 0.0f, Pie.tau, 20.0f);
-            BlurStack.pushBlurPie(centerX + 128.0f, centerY, 0.0f, 16.0f, 0.0f, Pie.tau, 20.0f);
-        }
-        BlurStack.flush(g);
     }
 
     private void updateHover(int mouseX, int mouseY) {
@@ -213,7 +199,7 @@ public class ModernAnimationRouletteScreen extends Screen {
     private void drawSlice(GuiGraphicsExtractor g, int sliceIndex, float sliceSpan, float inner, float outer, int color) {
         float start = sliceStartOffset() + sliceIndex * sliceSpan + 0.02f;
         float end = sliceStartOffset() + (sliceIndex + 1) * sliceSpan - 0.02f;
-        Pie.draw(g, centerX, centerY, inner, outer, start, end, color, 1.0f);
+        Pie.draw(g, centerX, centerY, inner, outer, start, end, color);
     }
 
     private void drawSettingsIcon(GuiGraphicsExtractor g, int sliceIndex, float sliceSpan, boolean hover) {
@@ -221,15 +207,7 @@ public class ModernAnimationRouletteScreen extends Screen {
         float r = 34.0f;
         int ix = centerX + (int) (r * Math.cos(mid)) - 8;
         int iy = centerY + (int) (r * Math.sin(mid)) - 8;
-        // Vulkan 后端下 GlStateManager 调用无效；GUI RenderState 默认已启用混合
-        if (McClient.isOpenGlBackend()) {
-            GlStateManager._enableBlend(0);
-            GlStateManager._blendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA, GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
-        }
         g.blit(RenderPipelines.GUI_TEXTURED, settingsIcon, ix, iy, 0.0f, 0.0f, 16, 16, 32, 32, 32, 32);
-        if (McClient.isOpenGlBackend()) {
-            GlStateManager._disableBlend(0);
-        }
     }
 
     private void renderLabels(GuiGraphicsExtractor g) {
@@ -285,14 +263,7 @@ public class ModernAnimationRouletteScreen extends Screen {
     private void renderCenter(GuiGraphicsExtractor g) {
         if (animatableModel.getEntity() instanceof Player) {
             Identifier tex = AnimationLockEvent.isLocked() ? lockIcon : unlockIcon;
-            if (McClient.isOpenGlBackend()) {
-                GlStateManager._enableBlend(0);
-                GlStateManager._blendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA, GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
-            }
             g.blit(RenderPipelines.GUI_TEXTURED, tex, centerX - 16, centerY - 16, 0.0f, 0.0f, 32, 32, 64, 64, 64, 64);
-            if (McClient.isOpenGlBackend()) {
-                GlStateManager._disableBlend(0);
-            }
         } else {
             g.centeredText(this.font, Component.translatable("gui.yes_steve_model.roulette.stop"), centerX, centerY - 4, 0xFFFFFFFF);
         }
@@ -306,7 +277,7 @@ public class ModernAnimationRouletteScreen extends Screen {
 
     private void drawPageButton(GuiGraphicsExtractor g, float cx, float cy, boolean enabled, boolean hover, String arrow) {
         int color = !enabled ? 0x40000000 : (hover ? 0xD0FFFFFF : 0x90000000);
-        Pie.draw(g, cx, cy, 0.0f, 16.0f, 0.0f, Pie.tau, color, 1.0f);
+        Pie.draw(g, cx, cy, 0.0f, 16.0f, 0.0f, Pie.tau, color);
         int textColor = enabled ? (hover ? 0xFF000000 : 0xFFFFFFFF) : 0x60FFFFFF;
         g.centeredText(this.font, arrow, (int) cx, (int) cy - 4, textColor);
     }
@@ -408,6 +379,14 @@ public class ModernAnimationRouletteScreen extends Screen {
         return super.mouseClicked(event, doubleClick);
     }
 
+    /** The next wheel of this model opens in this sub-menu, one step below the first page. */
+    public static void setInitialSubmenu(String modelId, String submenu) {
+        lastModelId = modelId;
+        navigationStack.clear();
+        navigationStack.addLast(MutablePair.of(StringPool.EMPTY, 0));
+        navigationStack.addLast(MutablePair.of(submenu, 0));
+    }
+
     private void navigateTo(int targetIndex) {
         while (navigationStack.size() > targetIndex + 1) navigationStack.removeLast();
         rip.ysm.compat.mc.McClient.setScreen(Minecraft.getInstance(), new ModernAnimationRouletteScreen(lastModelId, renderContext, animatableModel, returnScreen, selectionCallback));
@@ -465,6 +444,12 @@ public class ModernAnimationRouletteScreen extends Screen {
         } else {
             super.onClose();
         }
+    }
+
+    /** So that the preview of the NPC editor is still there after the choice. */
+    @Override
+    public List<String> shownModels() {
+        return ShowsModels.ofPreview(this.animatableModel);
     }
 
     private boolean openConfigGroup(String value) {

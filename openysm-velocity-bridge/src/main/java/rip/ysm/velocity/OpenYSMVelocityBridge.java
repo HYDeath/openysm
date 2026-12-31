@@ -1,6 +1,8 @@
 package rip.ysm.velocity;
 
 import com.google.inject.Inject;
+import com.velocitypowered.api.event.EventTask;
+import com.velocitypowered.api.event.PostOrder;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
 import com.velocitypowered.api.event.connection.PluginMessageEvent;
@@ -16,14 +18,15 @@ import com.velocitypowered.api.proxy.messages.ChannelIdentifier;
 import com.velocitypowered.api.proxy.messages.MinecraftChannelIdentifier;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
 import org.slf4j.Logger;
+import rip.ysm.library.ContentSums;
+import rip.ysm.library.AuthNodes;
+import rip.ysm.library.NumberSetting;
 import rip.ysm.security.YsmCrypt;
 
 import java.io.ByteArrayOutputStream;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -42,6 +45,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntFunction;
 
 @Plugin(
         id = "openysm-velocity-bridge",
@@ -62,8 +66,15 @@ public final class OpenYSMVelocityBridge {
     private ModelIndex modelIndex;
 
     // Per-player state
+    /**
+     * The connection that everything below belongs to. Velocity reports the end of a connection that never got in as well (somebody
+     * with the same account who is refused, because the player is online already), and it may report the end of a player's old
+     * connection after the start of the new one. Neither may take anything away from the player who is here.
+     */
+    private final Map<UUID, Player> connections = new ConcurrentHashMap<>();
+    private final Object connectionLock = new Object();
     private final Map<UUID, SyncSession> syncSessions = new ConcurrentHashMap<>();
-    private final Map<UUID, Integer> entityIds = new ConcurrentHashMap<>();          // player -> entity id on its current server
+    private final Map<UUID, Entity> entityIds = new ConcurrentHashMap<>();           // player -> entity id on its current server
     private final Map<UUID, ModelState> playerModels = new ConcurrentHashMap<>();
     /** Persisted model + settings per player; the map lives in {@link #stateStore}, which writes it asynchronously. */
     private Map<UUID, PersistedState> persistedStates = new ConcurrentHashMap<>();
@@ -73,33 +84,63 @@ public final class OpenYSMVelocityBridge {
     /** Pre-force snapshot; key present means a live overlay is active. Never written to disk. */
     private final Map<UUID, ModelState> savedBeforeForce = new ConcurrentHashMap<>();
     /** FORCE arrived before the player was visible on the proxy. */
-    private final Map<UUID, ModelState> pendingForce = new ConcurrentHashMap<>();
+    private final Map<UUID, PendingForce> pendingForce = new ConcurrentHashMap<>();
     private final java.util.Set<UUID> readyClients = ConcurrentHashMap.newKeySet();
+    /**
+     * Players whose game has no YSM and who have worn a forced model since this proxy started. Every game keeps the last
+     * look of everybody it has seen, so whenever one of them turns up again it has to be told to show the skin.
+     */
+    private final java.util.Set<UUID> skinOnly = ConcurrentHashMap.newKeySet();
     private final java.util.Set<UUID> mutedFollowers = ConcurrentHashMap.newKeySet();
     /** What the last index sent to each player contained, so a refresh can be skipped when nothing changed for that player. */
     private final Map<UUID, SentIndex> lastSentIndex = new ConcurrentHashMap<>();
+    private final Map<UUID, EndedForce> endedForces = new ConcurrentHashMap<>();
     /** Players whose sync could not start because the model index was not built yet; synced as soon as it is. */
     private final Set<UUID> syncDeferred = ConcurrentHashMap.newKeySet();
     /** Per-player limiter for client gameplay packets (molang, animations, feedback). */
-    private final Map<UUID, TokenBucket> packetLimiters = new ConcurrentHashMap<>();
+    private final Map<UUID, ClientBudget> budgets = new ConcurrentHashMap<>();
+
+    /** How many handshakes a connection to one server has sent. */
+    private record Handshakes(long generation, int count) {
+    }
+
+    private final Map<UUID, Handshakes> handshakesOf = new ConcurrentHashMap<>();
+    private static final int MAX_HANDSHAKES = 5;
+    private final Map<UUID, ModelSwitchPacer> modelSwitches = new ConcurrentHashMap<>();
+    /** What each player's client sent and what has to stay in order with it. Replaced on every server switch. */
+    private final Map<UUID, PacketLane> lanes = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastLimitWarning = new ConcurrentHashMap<>();
     /** Source of unique connection generations (a plain per-player counter could repeat after a reconnect). */
     private final AtomicLong generationCounter = new AtomicLong();
     /** Replaced on every backend switch / disconnect so delayed tasks cannot fire on a stale connection. */
-    private final Map<UUID, Long> connectGeneration = new ConcurrentHashMap<>();
-    /** Handshake already started for this player's current {@link #connectGeneration} value. */
+    private final Map<UUID, Place> places = new ConcurrentHashMap<>();
+    /** Handshake already started for this player's current {@link #places} value. */
     private final Map<UUID, Long> handshakeStartedGeneration = new ConcurrentHashMap<>();
     /** Generation in which the client answered the version check (it can process YSM packets). */
     private final Map<UUID, Long> readyGeneration = new ConcurrentHashMap<>();
     /** Generation for which the full announce (own state out, everyone's state in) already ran. */
     private final Map<UUID, Long> announcedGeneration = new ConcurrentHashMap<>();
-    private final Set<UUID> announcePending = ConcurrentHashMap.newKeySet();
+    /** Generations with an announce on its way. One for the server before does nothing any more and must not stand in the way of the next. */
+    private final Set<Long> announcePending = ConcurrentHashMap.newKeySet();
+    /** Generation in which a model sync reached its end: the client has the files of all models now. */
+    private final Map<UUID, Long> syncedGeneration = new ConcurrentHashMap<>();
+    /** Generation for which the client was sent everybody's settings after that. */
+    private final Map<UUID, Long> settingsGeneration = new ConcurrentHashMap<>();
+    /** Generation in which a model the client names is a choice of the player, see {@link #isStartModel}. */
+    private final Map<UUID, Long> choosingGeneration = new ConcurrentHashMap<>();
+    /** The newest {@link #scheduleSettings} per viewer and player; an older one stops when a newer one starts. */
+    private final Map<SettingsPair, SettingsRun> settingsRuns = new ConcurrentHashMap<>();
     /** Owners whose private model is being made visible to others (one delayed re-broadcast each). */
     private final Set<UUID> visibilityRebroadcastPending = ConcurrentHashMap.newKeySet();
     /** When each client last asked for a model resync (a looping client must not become a sync storm). */
     private final Map<UUID, Long> lastClientResync = new ConcurrentHashMap<>();
     /** When each backend last said hello (companion sends one per player join). */
     private final Map<String, Long> lastHelloMillis = new ConcurrentHashMap<>();
+    /** Models that a backend forced and that are not in the list, so that each is reported once. */
+    private final Set<String> unknownForces = ConcurrentHashMap.newKeySet();
+    /** Permissions that fit several private models, so that each is reported once. */
+    private final Set<String> unclearPermissions = ConcurrentHashMap.newKeySet();
+    private volatile AuthNodes authNodes = new AuthNodes(null, List.of(), List.of(), true, unclearPermissions);
     /** Removed model id -> replacement id, from model-aliases.txt. */
     private volatile Map<String, String> modelAliases = Map.of();
     /** Velocity server names (lowercase) that sent a companion packet this proxy lifetime. */
@@ -111,6 +152,8 @@ public final class OpenYSMVelocityBridge {
      * is only unique within one backend, so the key includes the server name.
      */
     private final Map<String, NpcState> npcStates = new ConcurrentHashMap<>();
+    /** Backend -> the start its companion named last. */
+    private final Map<String, UUID> companionStarts = new ConcurrentHashMap<>();
     /** Backend servers whose companion speaks a protocol new enough to send NPC packets. */
     private final Set<String> npcCapableServers = ConcurrentHashMap.newKeySet();
     /** Proxy -> companion native NPC setting request: UUID, requestId, npcName, key, value. */
@@ -124,23 +167,22 @@ public final class OpenYSMVelocityBridge {
 
     // config
     private long modelSyncBytesPerSecond = 200L * 1024L * 1024L;
-    private boolean allowUpload = false;
-    private boolean allowLocalModels = false;
-    private String defaultModelId = "misc/1_alex";
-    private String defaultTextureId = "tartaric_acid";
+    private volatile boolean allowLocalModels = false;
+    private volatile String defaultModelId = "misc/1_alex";
+    private volatile String defaultTextureId = "tartaric_acid";
     /** Force-unmanaged Velocity server names (lowercase). Wins over everything else. */
     private Set<String> unmanagedServers = Set.of();
     /** If non-empty, only these Velocity server names (lowercase) are OpenYSM-managed. */
     private Set<String> managedServers = Set.of();
-    private long companionWaitMillis = 3000L;
+    private volatile long companionWaitMillis = 3000L;
     /** Cap for one player's model download, so a single new client cannot take the whole global budget. */
-    private long modelSyncPlayerBytesPerSecond = 8L * 1024L * 1024L;
+    private volatile long modelSyncPlayerBytesPerSecond = 8L * 1024L * 1024L;
     /** Model syncs started per second for players who are already online (reload / private-model refreshes). */
     private double resyncPlayersPerSecond = 3.0d;
     /** Model syncs started per second for players who are joining. */
     private double joinSyncsPerSecond = 20.0d;
     private int transferThreads = 4;
-    private int pingWatchSeconds = 60;
+    private volatile int pingWatchSeconds = 60;
 
     /** Global download budget shared by every transfer thread. */
     private TokenBucket globalBytes = new TokenBucket(32.0d * 1024.0d * 1024.0d, 32.0d * 1024.0d * 1024.0d);
@@ -150,25 +192,57 @@ public final class OpenYSMVelocityBridge {
         t.setDaemon(true);
         return t;
     });
-    /** Model download threads; each handles one player's requested models at a time. */
+    /** Model download threads; they take turns with everybody's downloads, see {@link ModelTransfers}. */
     private ExecutorService transferExecutor;
+    private ModelTransfers transfers;
+    private final java.util.concurrent.atomic.AtomicBoolean sumsLeftOutReported = new java.util.concurrent.atomic.AtomicBoolean();
     private final ExecutorService reloadExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "OpenYSM-Velocity-Reload");
         t.setDaemon(true);
         return t;
     });
     private final AtomicBoolean reloadRunning = new AtomicBoolean(false);
+    /** The words behind the Tab key: for a texture it reads the whole model file, and the downloads and joins do not wait for that. */
+    private final ExecutorService tabExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "OpenYSM-Velocity-Tab");
+        t.setDaemon(true);
+        return t;
+    });
 
-    private static final int MAX_CHUNK_SIZE = 30720;
     /** A sync that has not finished after this long is considered stuck and may be replaced. */
     private static final long SYNC_SESSION_TIMEOUT_MILLIS = 30_000L;
+    private static final long SYNC_WATCH_MILLIS = 250L;
+    /**
+     * When a sync is started again because the client did not answer. The hello comes again soon: a client that is still busy with the
+     * models of the last sync does not take one, and one that lost a packet between two servers takes the second.
+     */
+    private long helloAnswerMillis = 5_000L;
+    /** Before it asks for models, the client looks through its cache; with many models on a slow disk that takes a while. */
+    private long requestAnswerMillis = 45_000L;
+    private static final int MAX_SYNC_ATTEMPTS = 12;
+    /** Without access to a player's connection nobody knows how much is on its way: send this much per second at most. */
+    private static final double BLIND_BYTES_PER_SECOND = 4.0d * 1024.0d * 1024.0d;
     /** A backend that said hello this recently does not get asked for every player's entity id again. */
     private static final long HELLO_REFRESH_MILLIS = 60_000L;
     /** Actions without loop information are only replayed for this long after they started. */
     private static final long UNKNOWN_LOOP_ACTION_MAX_AGE_MILLIS = 10L * 60L * 1000L;
-    private static final int MAX_ANIMATION_NAME_LENGTH = 128;
-    private static final int MAX_ANIMATION_EXPRESSION_BYTES = 1024;
+    static final int MAX_ANIMATION_NAME_LENGTH = 128;
+    /**
+     * When stored settings follow the set-model packet. A client forgets the settings of a model when it loads that model, and does not
+     * tell when it is done. The first time is right for a model that is in memory already, the second for one that has to be read from
+     * disk; a client that just joined reads many models one after another, so it gets them a third time.
+     */
+    private static final long[] SETTINGS_DELAYS_MILLIS = {0L, 3_000L};
+    private static final long[] SETTINGS_DELAYS_AFTER_SYNC_MILLIS = {0L, 3_000L, 12_000L};
+    /** How long after the announce a client may still name the model it started with: it was on its way, or the client was busy. */
+    private static final long START_MODEL_MILLIS = 3_000L;
+    /** {@code ysm.sync} takes at most this many numbers. */
+    private static final int MAX_SYNC_ARGUMENTS = 16;
     private static final int MAX_FEEDBACK_VARIABLES = 64;
+    /** So many packets that no key fits, and the sync is over. A few are normal: answers that crossed a new hello. */
+    private static final int MAX_UNREADABLE_PACKETS = 8;
+    /** So long after CLEAR, or after its model sync and the announce on the next server, the client may still name a forced model as its own, see {@link #relaySwitchModel}. */
+    private static final long LATE_NAME_MILLIS = 5_000L;
     /** Upper bound for one editor NPC list, so a corrupt or hostile companion cannot blow up the proxy. */
     private static final int MAX_NPC_LIST_ENTRIES = 4096;
 
@@ -189,6 +263,7 @@ public final class OpenYSMVelocityBridge {
             return t;
         });
         stateStore = new PlayerStateStore(dataDirectory.resolve("player-states.properties"), logger, 2000L);
+        stateStore.setDefaultModel(() -> defaultModelId);
         persistedStates = stateStore.states();
         stateStore.load();
         resyncQueue = new ResyncQueue(this::startQueuedSync, joinSyncsPerSecond, resyncPlayersPerSecond, scheduler);
@@ -198,6 +273,19 @@ public final class OpenYSMVelocityBridge {
 
         Path ysmRoot = dataDirectory.resolve("config").resolve("yes_steve_model");
         modelIndex = new ModelIndex(java.util.logging.Logger.getLogger("OpenYSM"), ysmRoot);
+        transfers = new ModelTransfers(transferExecutor, scheduler, globalBytes, new ModelTransfers.Library() {
+            @Override
+            public Path file(String name) {
+                return modelIndex.cacheServerDir().resolve(name);
+            }
+
+            @Override
+            public boolean restore(String name) {
+                return modelIndex.restoreCache(name);
+            }
+        }, 4, message -> logger.warn("[OpenYSM] {}", message));
+        modelIndex.setInUse(transfers::isWanted);
+        scheduler.scheduleWithFixedDelay(this::watchSyncs, 1_000L, SYNC_WATCH_MILLIS, java.util.concurrent.TimeUnit.MILLISECONDS);
         startReload(false, false, null);
         registerCommands();
         logger.info("[OpenYSM] Velocity bridge enabled. YSM channel={}, companion channel={}, "
@@ -220,6 +308,7 @@ public final class OpenYSMVelocityBridge {
         }
         scheduler.shutdownNow();
         reloadExecutor.shutdownNow();
+        tabExecutor.shutdownNow();
         if (transferExecutor != null) {
             transferExecutor.shutdownNow();
         }
@@ -231,73 +320,119 @@ public final class OpenYSMVelocityBridge {
                 .aliases("openysmproxy", "openysm", "oysm")
                 .plugin(this)
                 .build();
-        cm.register(meta, (com.velocitypowered.api.command.SimpleCommand) invocation -> {
-            com.velocitypowered.api.command.CommandSource src = invocation.source();
-            String[] args = invocation.arguments();
-            if (!src.hasPermission("openysm.admin")) {
-                src.sendMessage(net.kyori.adventure.text.Component.text("你没有权限执行这个命令。"));
-                return;
+        cm.register(meta, new com.velocitypowered.api.command.SimpleCommand() {
+            @Override
+            public void execute(Invocation invocation) {
+                runCommand(invocation.source(), invocation.arguments());
             }
-            if (args.length >= 1 && (args[0].equalsIgnoreCase("status") || args[0].equalsIgnoreCase("状态") || args[0].equalsIgnoreCase("stats") || args[0].equalsIgnoreCase("统计"))) {
-                sendStatus(src);
-                return;
-            }
-            if (args.length >= 1 && (args[0].equalsIgnoreCase("reload") || args[0].equalsIgnoreCase("重载"))) {
-                boolean force = args.length >= 2 && (args[1].equalsIgnoreCase("force") || args[1].equalsIgnoreCase("强制"));
-                if (startReload(true, force, src)) {
-                    src.sendMessage(net.kyori.adventure.text.Component.text(
-                            "OpenYSM 正在后台重载模型索引（只重新解析有变化的模型）。只有模型列表真的变了，才会分批同步在线玩家"
-                                    + (force ? "（已指定 force：无论是否变化都同步）" : "") + "，完成后会在这里和控制台汇报。"));
-                } else {
-                    src.sendMessage(net.kyori.adventure.text.Component.text("已经有一次重载或清理在运行，请等它结束后再试。"));
+
+            @Override
+            public java.util.concurrent.CompletableFuture<List<String>> suggestAsync(Invocation invocation) {
+                if (!invocation.source().hasPermission("openysm.admin")) {
+                    return java.util.concurrent.CompletableFuture.completedFuture(List.of());
                 }
+                return java.util.concurrent.CompletableFuture.supplyAsync(() -> commandWords(invocation.arguments()), tabExecutor);
+            }
+        });
+    }
+
+    private List<String> commandWords(String[] typed) {
+        List<String> players = new ArrayList<>();
+        List<String> forced = new ArrayList<>();
+        for (Player player : proxy.getAllPlayers()) {
+            players.add(player.getUsername());
+            if (savedBeforeForce.containsKey(player.getUniqueId()) || pendingForce.containsKey(player.getUniqueId())) {
+                forced.add(player.getUsername());
+            }
+        }
+        return CommandWords.after(typed, players, forced, modelIndex.listed().byId().keySet(), modelIndex::texturesOf);
+    }
+
+    private void runCommand(com.velocitypowered.api.command.CommandSource src, String[] args) {
+        if (!src.hasPermission("openysm.admin")) {
+            src.sendMessage(net.kyori.adventure.text.Component.text("你没有权限执行这个命令。"));
+            return;
+        }
+        if (args.length >= 1 && (args[0].equalsIgnoreCase("status") || args[0].equalsIgnoreCase("状态") || args[0].equalsIgnoreCase("stats") || args[0].equalsIgnoreCase("统计"))) {
+            sendStatus(src);
+            return;
+        }
+        if (args.length >= 1 && (args[0].equalsIgnoreCase("reload") || args[0].equalsIgnoreCase("重载"))) {
+            boolean force = args.length >= 2 && (args[1].equalsIgnoreCase("force") || args[1].equalsIgnoreCase("强制"));
+            if (args.length > (force ? 2 : 1)) {
+                src.sendMessage(net.kyori.adventure.text.Component.text("看不懂「" + args[force ? 2 : 1] + "」，没有重载。用法：/ysmbridge reload [force]"));
                 return;
             }
-            if (args.length >= 1 && (args[0].equalsIgnoreCase("cleancache") || args[0].equalsIgnoreCase("清理缓存"))) {
-                if (!reloadRunning.compareAndSet(false, true)) {
-                    src.sendMessage(net.kyori.adventure.text.Component.text("已经有一次重载或清理在运行，请等它结束后再试。"));
-                    return;
-                }
-                src.sendMessage(net.kyori.adventure.text.Component.text("正在后台清理没有被任何模型引用的服务端缓存文件……"));
-                reloadExecutor.execute(() -> {
-                    try {
-                        long[] result = modelIndex.cleanOrphanCaches();
-                        String message = "OpenYSM 已清理 " + result[0] + " 个孤儿缓存文件，释放约 " + (result[1] / 1024L) + " MB";
-                        logger.info("[OpenYSM] {}", message);
-                        src.sendMessage(net.kyori.adventure.text.Component.text(message));
-                    } catch (Exception e) {
-                        logger.warn("[OpenYSM] Cache cleanup failed: {}", e.toString());
-                    } finally {
-                        reloadRunning.set(false);
-                    }
-                });
-                return;
-            }
-            if (args.length >= 3 && (args[0].equalsIgnoreCase("force") || args[0].equalsIgnoreCase("强制"))) {
-                Player target = proxy.getPlayer(args[1]).orElse(null);
-                if (target == null) {
-                    src.sendMessage(net.kyori.adventure.text.Component.text("找不到玩家：" + args[1]));
-                    return;
-                }
-                String texture = args.length >= 4 ? args[3] : "";
-                forceModel(target, args[2], texture);
+            if (startReload(true, force, src)) {
                 src.sendMessage(net.kyori.adventure.text.Component.text(
-                        "已强制 " + target.getUsername() + " → " + args[2] + (texture.isBlank() ? "" : " / " + texture)));
+                        "OpenYSM 正在后台重载设置和模型索引（只重新解析有变化的模型）。只有模型列表真的变了，才会分批同步在线玩家"
+                                + (force ? "（已指定 force：无论是否变化都同步）" : "") + "，完成后会在这里和控制台汇报。"));
+            } else {
+                src.sendMessage(net.kyori.adventure.text.Component.text("已经有一次重载或清理在运行，请等它结束后再试。"));
+            }
+            return;
+        }
+        if (args.length >= 1 && (args[0].equalsIgnoreCase("cleancache") || args[0].equalsIgnoreCase("清理缓存"))) {
+            if (!reloadRunning.compareAndSet(false, true)) {
+                src.sendMessage(net.kyori.adventure.text.Component.text("已经有一次重载或清理在运行，请等它结束后再试。"));
                 return;
             }
-            if (args.length >= 2 && (args[0].equalsIgnoreCase("clear") || args[0].equalsIgnoreCase("还原"))) {
-                Player target = proxy.getPlayer(args[1]).orElse(null);
-                if (target == null) {
-                    src.sendMessage(net.kyori.adventure.text.Component.text("找不到玩家：" + args[1]));
-                    return;
+            src.sendMessage(net.kyori.adventure.text.Component.text("正在后台清理没有被任何模型引用的服务端缓存文件……"));
+            reloadExecutor.execute(() -> {
+                try {
+                    long[] result = modelIndex.cleanOrphanCaches();
+                    String message = "OpenYSM 已清理 " + result[0] + " 个孤儿缓存文件，释放约 " + (result[1] / 1024L) + " MB";
+                    logger.info("[OpenYSM] {}", message);
+                    src.sendMessage(net.kyori.adventure.text.Component.text(message));
+                } catch (Exception e) {
+                    logger.warn("[OpenYSM] Cache cleanup failed: {}", e.toString());
+                    src.sendMessage(net.kyori.adventure.text.Component.text("OpenYSM 清理缓存失败：" + e));
+                } finally {
+                    reloadRunning.set(false);
                 }
-                clearForcedModel(target.getUniqueId());
-                src.sendMessage(net.kyori.adventure.text.Component.text("已还原 " + target.getUsername() + " 的强制模型"));
+            });
+            return;
+        }
+        if (args.length >= 3 && (args[0].equalsIgnoreCase("force") || args[0].equalsIgnoreCase("强制"))) {
+            Player target = proxy.getPlayer(args[1]).orElse(null);
+            if (target == null) {
+                src.sendMessage(net.kyori.adventure.text.Component.text("找不到玩家：" + args[1]));
                 return;
+            }
+            ForceChoice choice = ForceChoice.of(modelIndex, allowLocalModels, List.of(args).subList(2, args.length));
+            if (choice.modelId() != null) {
+                changeForce(target.getUniqueId(), null, new ModelState(choice.modelId(), choice.textureId()));
             }
             src.sendMessage(net.kyori.adventure.text.Component.text(
-                    "用法：/ysmbridge <reload [force]|status|cleancache|force <玩家> <模型> [贴图]|clear <玩家>>"));
-        });
+                    choice.modelId() == null ? choice.text() : "已强制 " + target.getUsername() + " → " + choice.text() + whoSeesIt(target)));
+            return;
+        }
+        if (args.length >= 2 && (args[0].equalsIgnoreCase("clear") || args[0].equalsIgnoreCase("还原"))) {
+            Player target = proxy.getPlayer(args[1]).orElse(null);
+            if (target == null) {
+                src.sendMessage(net.kyori.adventure.text.Component.text("找不到玩家：" + args[1]));
+                return;
+            }
+            changeForce(target.getUniqueId(), null, null);
+            src.sendMessage(net.kyori.adventure.text.Component.text("已还原 " + target.getUsername() + " 的强制模型"));
+            return;
+        }
+        src.sendMessage(net.kyori.adventure.text.Component.text(
+                "用法：/ysmbridge <reload [force]|status|cleancache|force <玩家> <模型> [贴图]|clear <玩家>>"));
+    }
+
+    /** Nothing, unless nobody sees the forced model for now. */
+    private String whoSeesIt(Player player) {
+        RegisteredServer server = player.getCurrentServer().map(ServerConnection::getServer).orElse(null);
+        if (server == null) {
+            return "。他还没有进任何服务器，进去以后才看得到";
+        }
+        String name = "。注意：他在的服务器 " + server.getServerInfo().getName();
+        return switch (ysmMode(server)) {
+            case MANAGED -> "";
+            case UNMANAGED -> name + " 不归代理插件管，没有人看得到；他换服以后强制就取消了，要到那边再强制一次";
+            case UNKNOWN -> name + " 还没有伴随插件的消息，现在没有人看得到";
+        };
     }
 
     /** Report per-player YSM handshake state + current model — replaces the old /openysm status. */
@@ -330,8 +465,11 @@ public final class OpenYSMVelocityBridge {
         if (modelIndex != null && !modelIndex.failureSummaries().isEmpty()) {
             List<String> failures = modelIndex.failureSummaries();
             src.sendMessage(net.kyori.adventure.text.Component.text("无法使用的模型 " + failures.size() + " 个（解析失败，所有人都看不到）："));
-            for (int i = 0; i < Math.min(5, failures.size()); i++) {
+            for (int i = 0; i < Math.min(50, failures.size()); i++) {
                 src.sendMessage(net.kyori.adventure.text.Component.text("  - " + failures.get(i)));
+            }
+            if (failures.size() > 50) {
+                src.sendMessage(net.kyori.adventure.text.Component.text("  … 还有 " + (failures.size() - 50) + " 个，原因在代理启动时的日志里"));
             }
         }
         for (Player p : all) {
@@ -351,82 +489,168 @@ public final class OpenYSMVelocityBridge {
         return BridgeProtocol.YSM_CHANNEL;
     }
 
+    /** These are looked at each time they are needed, so that a reload takes them over. */
+    private static final List<String> SETTINGS_AT_ONCE = List.of("allow-local-models", "default-model-id", "default-texture-id",
+            "model-sync-player-mib-per-second", "reload-ping-watch-seconds", "companion-wait-millis");
+    /** These are read once, when the threads, the queue and the servers are set up. */
+    private static final List<String> SETTINGS_OF_THE_START = List.of("model-sync-mib-per-second", "model-transfer-threads",
+            "resync-players-per-second", "join-syncs-per-second", "unmanaged-servers", "managed-servers");
+
+    /** The proxy has nobody who takes an upload. The setting stays in the file, so that older files have no unknown one. */
+    private static final String NO_UPLOADS = "allow-upload";
+    /** In English: {@link Properties} writes other letters here as numbers. */
+    private static final String ABOUT_THE_FILE = "OpenYSM Velocity bridge config\n"
+            + "allow-upload does nothing here, the proxy plugin takes no uploads: switch it on in the standalone Folia plugin.";
+
+    private Properties settingsAtStart = new Properties();
+    private Properties settings = new Properties();
+
     private void loadConfig() {
         try {
-            Files.createDirectories(dataDirectory);
-            Path cfg = dataDirectory.resolve("config.properties");
-            Properties props = new Properties();
-            if (Files.isRegularFile(cfg)) {
-                try (var in = Files.newBufferedReader(cfg)) {
-                    props.load(in);
-                }
-            } else {
-                props.setProperty("allow-upload", "false");
-                props.setProperty("allow-local-models", "false");
-                props.setProperty("default-model-id", "misc/1_alex");
-                props.setProperty("default-texture-id", "tartaric_acid");
-                props.setProperty("model-sync-mib-per-second", "32");
-                props.setProperty("model-sync-player-mib-per-second", "8");
-                props.setProperty("model-transfer-threads", "4");
-                props.setProperty("resync-players-per-second", "3");
-                props.setProperty("join-syncs-per-second", "20");
-                props.setProperty("reload-ping-watch-seconds", "60");
-                props.setProperty("unmanaged-servers", "");
-                props.setProperty("managed-servers", "");
-                props.setProperty("companion-wait-millis", "3000");
-                try (var out = Files.newBufferedWriter(cfg)) {
-                    props.store(out, "OpenYSM Velocity bridge config");
-                }
-            }
-            boolean wroteNewKeys = false;
-            if (!props.containsKey("unmanaged-servers")) {
-                props.setProperty("unmanaged-servers", "");
-                wroteNewKeys = true;
-            }
-            if (!props.containsKey("managed-servers")) {
-                props.setProperty("managed-servers", "");
-                wroteNewKeys = true;
-            }
-            if (!props.containsKey("companion-wait-millis")) {
-                props.setProperty("companion-wait-millis", "3000");
-                wroteNewKeys = true;
-            }
-            // Tunables added in 1.1.0: written out with their defaults so an operator can see and change them.
-            for (String[] entry : new String[][]{
-                    {"model-sync-player-mib-per-second", "8"},
-                    {"model-transfer-threads", "4"},
-                    {"resync-players-per-second", "3"},
-                    {"join-syncs-per-second", "20"},
-                    {"reload-ping-watch-seconds", "60"}}) {
-                if (!props.containsKey(entry[0])) {
-                    props.setProperty(entry[0], entry[1]);
-                    wroteNewKeys = true;
-                }
-            }
-            if (wroteNewKeys) {
-                try (var out = Files.newBufferedWriter(cfg)) {
-                    props.store(out, "OpenYSM Velocity bridge config");
-                }
-            }
-            allowUpload = Boolean.parseBoolean(props.getProperty("allow-upload", "false"));
-            allowLocalModels = Boolean.parseBoolean(props.getProperty("allow-local-models", "false"));
-            defaultModelId = props.getProperty("default-model-id", "misc/1_alex");
-            defaultTextureId = props.getProperty("default-texture-id", "tartaric_acid");
-            long mib = Long.parseLong(props.getProperty("model-sync-mib-per-second", "32"));
-            modelSyncBytesPerSecond = Math.max(1L, mib) * 1024L * 1024L;
-            long playerMib = parseLongOr(props, "model-sync-player-mib-per-second", 8L);
-            modelSyncPlayerBytesPerSecond = Math.max(1L, playerMib) * 1024L * 1024L;
-            transferThreads = (int) Math.max(1L, Math.min(16L, parseLongOr(props, "model-transfer-threads", 4L)));
-            resyncPlayersPerSecond = Math.max(0.2d, parseDoubleOr(props, "resync-players-per-second", 3.0d));
-            joinSyncsPerSecond = Math.max(0.5d, parseDoubleOr(props, "join-syncs-per-second", 20.0d));
-            pingWatchSeconds = (int) Math.max(0L, Math.min(600L, parseLongOr(props, "reload-ping-watch-seconds", 60L)));
+            Properties props = readConfig();
+            settingsAtStart = props;
+            transferThreads = (int) numberOfTheStart(props, "model-transfer-threads", this::warnAboutSetting);
+            resyncPlayersPerSecond = numberOfTheStart(props, "resync-players-per-second", this::warnAboutSetting);
+            joinSyncsPerSecond = numberOfTheStart(props, "join-syncs-per-second", this::warnAboutSetting);
+            modelSyncBytesPerSecond = (long) (numberOfTheStart(props, "model-sync-mib-per-second", this::warnAboutSetting) * 1024 * 1024);
             globalBytes = new TokenBucket(modelSyncBytesPerSecond, modelSyncBytesPerSecond);
             unmanagedServers = parseServerList(props.getProperty("unmanaged-servers", ""));
             managedServers = parseServerList(props.getProperty("managed-servers", ""));
-            companionWaitMillis = Math.max(0L, Long.parseLong(props.getProperty("companion-wait-millis", "3000")));
+            takeOver(props, this::warnAboutSetting);
         } catch (Exception e) {
             logger.warn("[OpenYSM] Failed to load config: {}", e.getMessage());
         }
+    }
+
+    private static double numberOfTheStart(Properties props, String key, java.util.function.Consumer<String> warning) {
+        return switch (key) {
+            case "model-transfer-threads" -> number(props, key, 4, 1, 16, warning);
+            case "resync-players-per-second" -> number(props, key, 3, 0.2, 1000, warning);
+            case "join-syncs-per-second" -> number(props, key, 20, 0.5, 1000, warning);
+            case "model-sync-mib-per-second" -> number(props, key, 32, 1, 100_000, warning);
+            default -> 0; // a list of servers
+        };
+    }
+
+    /** @return what is to be said about it; empty: nothing was changed */
+    private List<String> reloadConfig() {
+        Properties props;
+        try {
+            if (!Files.isRegularFile(dataDirectory.resolve("config.properties"))) {
+                return List.of("config.properties 不见了，设置保持原样。");
+            }
+            props = readConfig();
+        } catch (Exception e) {
+            logger.warn("[OpenYSM] Failed to load config: {}", e.getMessage());
+            return List.of("config.properties 读不了，设置保持原样：" + e.getMessage());
+        }
+        List<String> now = new ArrayList<>();
+        List<String> later = new ArrayList<>();
+        List<String> unknown = new ArrayList<>();
+        List<String> said = new ArrayList<>();
+        java.util.function.Consumer<String> wrong = warning -> {
+            warnAboutSetting(warning);
+            said.add("config.properties: " + warning);
+        };
+        Set<String> keys = new java.util.TreeSet<>(props.stringPropertyNames());
+        keys.addAll(settings.stringPropertyNames());
+        keys.remove(NO_UPLOADS); // see sayWhatDoesNothing
+        for (String key : keys) {
+            String value = props.getProperty(key);
+            boolean ofTheStart = SETTINGS_OF_THE_START.contains(key);
+            if (java.util.Objects.equals(value, (ofTheStart ? settingsAtStart : settings).getProperty(key))) {
+                continue;
+            }
+            if (ofTheStart || SETTINGS_AT_ONCE.contains(key)) {
+                (ofTheStart ? later : now).add(key + (value == null ? "（删掉了，用默认值）" : "=" + value));
+            } else if (value != null) {
+                unknown.add(key);
+            }
+            if (ofTheStart) {
+                numberOfTheStart(props, key, wrong); // only to say it now and not at the next start
+            }
+        }
+        takeOver(props, wrong);
+        if (!unknown.isEmpty()) {
+            said.add("不认识的设置，没有作用：" + String.join("，", unknown));
+        }
+        if (!now.isEmpty()) {
+            said.add("设置已生效：" + String.join("，", now));
+        }
+        if (!later.isEmpty()) {
+            said.add("这些设置改了，要重启代理才生效：" + String.join("，", later));
+        }
+        return said;
+    }
+
+    private void takeOver(Properties props, java.util.function.Consumer<String> warning) {
+        settings = props;
+        allowLocalModels = Boolean.parseBoolean(props.getProperty("allow-local-models", "false"));
+        defaultModelId = props.getProperty("default-model-id", "misc/1_alex");
+        defaultTextureId = props.getProperty("default-texture-id", "tartaric_acid");
+        modelSyncPlayerBytesPerSecond = (long) (number(props, "model-sync-player-mib-per-second", 8, 1, 100_000, warning) * 1024 * 1024);
+        pingWatchSeconds = (int) number(props, "reload-ping-watch-seconds", 60, 0, 600, warning);
+        companionWaitMillis = (long) number(props, "companion-wait-millis", 3000, 0, 3_600_000, warning);
+    }
+
+    private Properties readConfig() throws IOException {
+        Files.createDirectories(dataDirectory);
+        Path cfg = dataDirectory.resolve("config.properties");
+        Properties props = new Properties();
+        if (Files.isRegularFile(cfg)) {
+            try (var in = Files.newBufferedReader(cfg)) {
+                props.load(in);
+            }
+        } else {
+            props.setProperty(NO_UPLOADS, "false");
+            props.setProperty("allow-local-models", "false");
+            props.setProperty("default-model-id", "misc/1_alex");
+            props.setProperty("default-texture-id", "tartaric_acid");
+            props.setProperty("model-sync-mib-per-second", "32");
+            props.setProperty("model-sync-player-mib-per-second", "8");
+            props.setProperty("model-transfer-threads", "4");
+            props.setProperty("resync-players-per-second", "3");
+            props.setProperty("join-syncs-per-second", "20");
+            props.setProperty("reload-ping-watch-seconds", "60");
+            props.setProperty("unmanaged-servers", "");
+            props.setProperty("managed-servers", "");
+            props.setProperty("companion-wait-millis", "3000");
+            try (var out = Files.newBufferedWriter(cfg)) {
+                props.store(out, ABOUT_THE_FILE);
+            }
+        }
+        boolean wroteNewKeys = false;
+        if (!props.containsKey("unmanaged-servers")) {
+            props.setProperty("unmanaged-servers", "");
+            wroteNewKeys = true;
+        }
+        if (!props.containsKey("managed-servers")) {
+            props.setProperty("managed-servers", "");
+            wroteNewKeys = true;
+        }
+        if (!props.containsKey("companion-wait-millis")) {
+            props.setProperty("companion-wait-millis", "3000");
+            wroteNewKeys = true;
+        }
+        // Tunables added in 1.1.0: written out with their defaults so an operator can see and change them.
+        for (String[] entry : new String[][]{
+                {"model-sync-player-mib-per-second", "8"},
+                {"model-transfer-threads", "4"},
+                {"resync-players-per-second", "3"},
+                {"join-syncs-per-second", "20"},
+                {"reload-ping-watch-seconds", "60"}}) {
+            if (!props.containsKey(entry[0])) {
+                props.setProperty(entry[0], entry[1]);
+                wroteNewKeys = true;
+            }
+        }
+        if (wroteNewKeys) {
+            try (var out = Files.newBufferedWriter(cfg)) {
+                props.store(out, ABOUT_THE_FILE);
+            }
+        }
+        props.replaceAll((key, value) -> value.toString().strip()); // a space behind a value stays in it otherwise
+        return props;
     }
 
     /**
@@ -464,20 +688,32 @@ public final class OpenYSMVelocityBridge {
         }
     }
 
-    private static long parseLongOr(Properties props, String key, long fallback) {
-        try {
-            return Long.parseLong(props.getProperty(key, String.valueOf(fallback)).trim());
-        } catch (NumberFormatException e) {
-            return fallback;
+    /** Settings that do nothing as they are: once after each reading of the models, for before that none is in the list. */
+    private void sayWhatDoesNothing(com.velocitypowered.api.command.CommandSource requester) {
+        List<String> said = new ArrayList<>();
+        if (Boolean.parseBoolean(settings.getProperty(NO_UPLOADS))) {
+            said.add("代理插件没有上传功能，allow-upload 不起作用；上传要在单独使用的 Folia 插件里打开。");
+        }
+        String model = defaultModelId;
+        ModelIndex.Listed listed = modelIndex.listed();
+        String problem = rip.ysm.library.DefaultModel.problem(model, defaultTextureId, listed.has(model), listed.isMissingForNow(model), () -> modelIndex.texturesOf(model));
+        if (problem != null) {
+            said.add(problem);
+        }
+        for (String line : said) {
+            warnAboutSetting(line);
+            if (requester instanceof Player) { // the console sees the log
+                tell(requester, "config.properties: " + line);
+            }
         }
     }
 
-    private static double parseDoubleOr(Properties props, String key, double fallback) {
-        try {
-            return Double.parseDouble(props.getProperty(key, String.valueOf(fallback)).trim());
-        } catch (NumberFormatException e) {
-            return fallback;
-        }
+    private void warnAboutSetting(String warning) {
+        logger.warn("[OpenYSM] config.properties: {}", warning);
+    }
+
+    private static double number(Properties props, String key, double normal, double min, double max, java.util.function.Consumer<String> warning) {
+        return NumberSetting.read(key, props.getProperty(key), normal, min, max, warning);
     }
 
     private static Set<String> parseServerList(String raw) {
@@ -509,6 +745,16 @@ public final class OpenYSMVelocityBridge {
         return server.getServerInfo().getName().toLowerCase(Locale.ROOT);
     }
 
+    /**
+     * Every backend counts its own entity ids, so an id means nothing without the server it is from: on another one it is somebody else.
+     * All that names an entity goes out through {@link #sendAbout} and {@link #broadcastAbout}, which only reach players on that server.
+     */
+    private record Entity(RegisteredServer server, int id) {
+        private boolean isSame(Entity other) {
+            return other != null && id == other.id && serverKey(server).equals(serverKey(other.server));
+        }
+    }
+
     /** An NPC entity id is only unique inside one backend, so the map key carries the server name. */
     private static String npcKey(RegisteredServer server, int entityId) {
         return serverKey(server) + '#' + entityId;
@@ -525,15 +771,15 @@ public final class OpenYSMVelocityBridge {
      * an NPC has no persisted state, no molang variables and no action history, so it only ever needs
      * the bare set-model packet.
      */
-    private void sendNpcModelTo(Player viewer, int entityId, String modelId, String textureId, String actionName) {
+    private void sendNpcModelTo(Player viewer, Entity npc, String modelId, String textureId, String actionName) {
         if (modelId == null || modelId.isBlank()) {
             return;
         }
-        sendYsm(viewer, YsmWire.wrap(buildSetModelPacketWithoutAnimation(entityId, modelId, textureId)));
+        sendAbout(npc, viewer, YsmWire.wrap(buildSetModelPacketWithoutAnimation(npc.id, modelId, textureId)));
         // The action rides in its own player-state packet, sent after the model so the client already has
         // the assembly when it resolves the animation name. An empty key is meaningful: it clears the
         // action, which is how an admin removes an idle animation from an NPC.
-        sendYsm(viewer, YsmWire.wrap(buildPlayerAnimationState(entityId, actionName == null ? "" : actionName)));
+        sendAbout(npc, viewer, YsmWire.wrap(buildPlayerAnimationState(npc.id, actionName == null ? "" : actionName)));
     }
 
     /**
@@ -552,7 +798,7 @@ public final class OpenYSMVelocityBridge {
         }
         for (Player viewer : server.getPlayersConnected()) {
             // sendYsm already filters clients that never completed the YSM handshake.
-            sendNpcModelTo(viewer, current.entityId, current.modelId, current.textureId, current.actionName);
+            sendNpcModelTo(viewer, new Entity(server, current.entityId), current.modelId, current.textureId, current.actionName);
         }
     }
 
@@ -581,15 +827,25 @@ public final class OpenYSMVelocityBridge {
         return player.getCurrentServer().map(conn -> isManagedBackend(conn.getServer())).orElse(false);
     }
 
-    private long bumpGeneration(UUID playerId) {
+    /** @param server see {@link #serverKey}; every arrival on a server has a generation of its own */
+    private record Place(long generation, String server) {
+    }
+
+    private long bumpGeneration(UUID playerId, RegisteredServer server) {
         long generation = generationCounter.incrementAndGet();
-        connectGeneration.put(playerId, generation);
+        places.put(playerId, new Place(generation, serverKey(server)));
         return generation;
     }
 
     private long currentGeneration(UUID playerId) {
-        Long gen = connectGeneration.get(playerId);
-        return gen == null ? 0L : gen;
+        Place place = places.get(playerId);
+        return place == null ? 0L : place.generation();
+    }
+
+    /** @param server null: any */
+    private boolean isOn(UUID playerId, String server) {
+        Place place = places.get(playerId);
+        return place != null && (server == null || server.equals(place.server()));
     }
 
     private boolean generationMatches(Player player, long expected) {
@@ -708,15 +964,63 @@ public final class OpenYSMVelocityBridge {
     public void onServerConnected(ServerConnectedEvent event) {
         Player player = event.getPlayer();
         UUID id = player.getUniqueId();
-        long gen = bumpGeneration(id);
+        synchronized (connectionLock) {
+            Player before = connections.put(id, player);
+            if (before != null && before != player) {
+                forget(before); // its end was not reported yet
+            }
+        }
+        final long gen;
+        synchronized (connectionLock) { // from here on nothing that the server before said about the player's model counts
+            gen = bumpGeneration(id, event.getServer());
+            // The client goes on wearing a forced model until it is told something else here, also when nothing on the server before told it.
+            endedForces.computeIfPresent(id, (key, late) -> late.counts() ? new EndedForce(late.modelIds(), gen, Long.MAX_VALUE) : null);
+            if (event.getPreviousServer().isPresent()) {
+                // A forced model belongs to the backend that asked for it, and that one can no longer clear it.
+                // It asks again if the player comes back during the match.
+                ModelState own = savedBeforeForce.remove(id);
+                if (own != null) {
+                    ModelState forced = playerModels.get(id);
+                    if (forced != null && forced.modelId != null) {
+                        endedForces.merge(id, new EndedForce(Set.of(forced.modelId), gen, Long.MAX_VALUE), EndedForce::and);
+                    }
+                    if (readyClients.contains(id)) {
+                        playerModels.put(id, new ModelState(own.modelId, own.textureId));
+                    } else {
+                        playerModels.remove(id); // a game without YSM: the player has no model of their own
+                        skinOnly.add(id);
+                    }
+                    playerActions.remove(id);
+                }
+            }
+            pendingForce.computeIfPresent(id, (key, waiting) -> isOn(id, waiting.server()) ? waiting : null);
+        }
+        closeLane(id, gen); // what the new server says may be waiting in a new one already
+        modelSwitches.remove(id); // an answer that waited went with the lane, and the next one would wait for it
         clearNpcRequests(id);
         handshakeStartedGeneration.remove(id);
         // New backend: the client handshakes again and the entity id is stale until the companion reports the new one.
         entityIds.remove(id);
+        ClientBudget budget = budgets.get(id);
+        if (budget != null) {
+            budget.forgetWaiting(); // after the entity, see relaySetting
+        }
         readyGeneration.remove(id);
         announcedGeneration.remove(id);
+        syncedGeneration.remove(id);
+        settingsGeneration.remove(id);
+        choosingGeneration.remove(id);
         lastSentIndex.remove(id);
-        syncSessions.remove(id);
+        // A sync that is under way goes on after the switch: a released client waits for the rest of it and takes no new one before.
+        SyncSession running = syncSessions.get(id);
+        if (running != null) {
+            if (running.isInFlight()) {
+                running.generation = gen;
+                running.carriedOver = true;
+            } else {
+                syncSessions.remove(id, running);
+            }
+        }
         if (resyncQueue != null) {
             resyncQueue.remove(id);
         }
@@ -754,31 +1058,51 @@ public final class OpenYSMVelocityBridge {
 
     @Subscribe
     public void onDisconnect(DisconnectEvent event) {
-        UUID id = event.getPlayer().getUniqueId();
+        Player player = event.getPlayer();
+        synchronized (connectionLock) {
+            Player here = connections.get(player.getUniqueId());
+            if (here != null && here != player) {
+                return;
+            }
+            connections.remove(player.getUniqueId());
+            forget(player);
+        }
+    }
+
+    /** This connection is over. */
+    private void forget(Player player) {
+        UUID id = player.getUniqueId();
         // Nothing scheduled for the old connection may match a later one, so just forget the generation.
-        connectGeneration.remove(id);
+        places.remove(id);
+        closeLane(id, 0L);
         clearNpcRequests(id);
         handshakeStartedGeneration.remove(id);
         readyGeneration.remove(id);
         announcedGeneration.remove(id);
-        announcePending.remove(id);
+        syncedGeneration.remove(id);
+        settingsGeneration.remove(id);
+        choosingGeneration.remove(id);
         syncSessions.remove(id);
-        entityIds.remove(id);
-        readyClients.remove(id);
+        Entity entity = entityIds.remove(id);
+        boolean withYsm = readyClients.remove(id);
         lastSentIndex.remove(id);
         syncDeferred.remove(id);
-        packetLimiters.remove(id);
+        budgets.remove(id);
+        handshakesOf.remove(id);
+        modelSwitches.remove(id);
         lastLimitWarning.remove(id);
         lastClientResync.remove(id);
         playerActions.remove(id);
         if (resyncQueue != null) {
             resyncQueue.remove(id);
         }
-        savedBeforeForce.remove(id);
+        if (savedBeforeForce.remove(id) != null && !withYsm) {
+            skinOnly.add(id);
+        }
         pendingForce.remove(id);
-        ModelState model = playerModels.remove(id);
-        if (model != null) {
-            broadcastToServer(event.getPlayer(), YsmWire.wrap(buildJoinAnimationFollowPacket(model.entityId, false)), false);
+        endedForces.remove(id);
+        if (playerModels.remove(id) != null && entity != null) {
+            broadcastAbout(entity, id, YsmWire.wrap(buildJoinAnimationFollowPacket(entity.id, false)));
         }
         mutedFollowers.remove(id);
     }
@@ -787,8 +1111,15 @@ public final class OpenYSMVelocityBridge {
     // Plugin message routing
     // =====================================================================================
 
-    @Subscribe
-    public void onPluginMessage(PluginMessageEvent event) {
+    /**
+     * Has to be the first handler and must not be marked async: Velocity otherwise moves every event to a thread of its own, and two
+     * packets that follow each other closely (a slider being dragged) can then overtake each other. So this starts on the connection's
+     * network thread, where it only puts the packet into the player's {@link PacketLane}. The returned task moves the rest to another
+     * thread, as Velocity would have done: our own companion messages and the handlers of other plugins. Only which model a backend
+     * forces on a player goes into that player's lane too, see {@link #receiveForce}.
+     */
+    @Subscribe(order = PostOrder.FIRST, async = false)
+    public EventTask onPluginMessage(PluginMessageEvent event) {
         ChannelIdentifier id = event.getIdentifier();
         if (id.equals(ysmChannel)) {
             RegisteredServer backend = null;
@@ -802,38 +1133,155 @@ public final class OpenYSMVelocityBridge {
             // Only consume YSM on OpenYSM-managed backends. Native 1.20.1 YSM (and unknown backends
             // still waiting for a companion) must be forwarded, not eaten by the proxy.
             if (backend == null || !isManagedBackend(backend)) {
-                return;
+                return EventTask.async(() -> { });
             }
             event.setResult(PluginMessageEvent.ForwardResult.handled());
             if (player != null) {
-                handleYsmFromClient(player, event.getData());
+                receiveYsmFromClient(player, event.getData());
             }
-            return;
         }
         if (id.equals(companionChannel)) {
             event.setResult(PluginMessageEvent.ForwardResult.handled());
             if (event.getSource() instanceof ServerConnection conn) {
-                handleCompanion(conn.getServer(), event.getData());
+                receiveForce(conn.getServer(), event.getData());
+                return EventTask.async(() -> handleCompanion(conn.getServer(), event.getData()));
             }
         }
+        return EventTask.async(() -> { });
     }
 
-    private void handleYsmFromClient(Player player, byte[] data) {
-        if (!isPlayerOnManagedBackend(player)) {
-            return;
-        }
+    /** On the network thread: nothing here may take long. */
+    private void receiveYsmFromClient(Player player, byte[] data) {
         byte[] inner = YsmWire.unwrap(data);
         if (inner == null || inner.length == 0) {
             return;
         }
-        int packetId = inner[0] & 0xFF;
-        if (isGameplayPacket(packetId) && !allowGameplayPacket(player)) {
+        if (!budgetOf(player).allows(inner[0] & 0xFF, inner.length)) {
+            warnLimited(player, "is sending more YSM packets than a client does; dropping the excess");
+            if ((inner[0] & 0xFF) == ClientBudget.NPC_EDITOR) { // the editor waits for an answer
+                // 0: for no request in particular. With -1 the editor closes, because that answers whether the player may use it.
+                sendNpcEditResult(player, 0, false, inner.length > 8 * 1024 ? "内容太长，没有保存" : "操作太快，这一次没有生效，请稍后再试");
+            }
             return;
         }
+        inOrder(player, false, () -> handleYsmFromClient(player, inner));
+    }
+
+    /**
+     * On the network thread: puts a FORCE or CLEAR into the lane of the player it is about, so that it cannot overtake the one before,
+     * nor the player's own choice. What comes from a server that the player is not on (any more) does not count.
+     */
+    private void receiveForce(RegisteredServer server, byte[] data) {
+        int[] offset = {0};
+        UUID id;
+        ModelState model = null;
+        try {
+            int packetId = YsmWire.readVarInt(data, offset);
+            if (packetId != BridgeProtocol.M2P_FORCE_MODEL && packetId != BridgeProtocol.M2P_CLEAR_FORCE) {
+                return;
+            }
+            id = readUuid(data, offset);
+            if (packetId == BridgeProtocol.M2P_FORCE_MODEL) {
+                String modelId = YsmWire.readUtf(data, offset);
+                String textureId = YsmWire.readUtf(data, offset);
+                if (modelId == null || modelId.isBlank()) {
+                    return;
+                }
+                model = new ModelState(modelId, textureId == null ? "" : textureId);
+            }
+        } catch (RuntimeException e) {
+            logger.warn("[OpenYSM] Unreadable message about a forced model from '{}'", server.getServerInfo().getName());
+            return;
+        }
+        if (id != null) {
+            if (model != null && !isOnServer(model.modelId) && unknownForces.size() < 100 && unknownForces.add(model.modelId)) {
+                logger.warn("[OpenYSM] '{}' forces the model {}, which this proxy does not have; players will not see it",
+                        server.getServerInfo().getName(), model.modelId);
+            }
+            changeForce(id, serverKey(server), model);
+        }
+    }
+
+    /**
+     * @param server the backend that asks; null: the command
+     * @param model  null: the player's own again
+     */
+    private void changeForce(UUID id, String server, ModelState model) {
+        Player player = connections.get(id);
+        if (player == null) { // on no server yet
+            if (model == null) {
+                pendingForce.computeIfPresent(id, (key, waiting) -> server == null || server.equals(waiting.server()) ? null : waiting);
+            } else {
+                pendingForce.put(id, new PendingForce(server, model));
+            }
+        } else if (isOn(id, server)) {
+            inOrder(player, true, () -> {
+                if (model == null) {
+                    clearForcedModel(player, server);
+                } else {
+                    forceModel(player, server, model.modelId, model.textureId);
+                }
+            });
+        }
+    }
+
+    /**
+     * Runs the task after everything this player's client sent so far. It is dropped when the player leaves or changes server before
+     * its turn, and a packet of the client also when too much is waiting already.
+     */
+    private void inOrder(Player player, boolean ownTask, Runnable task) {
+        UUID id = player.getUniqueId();
+        long generation = currentGeneration(id);
+        if (generation <= 0L) {
+            return; // not connected (any more)
+        }
+        PacketLane lane = lanes.compute(id, (key, old) -> {
+            if (currentGeneration(id) != generation || old != null && old.generation == generation) {
+                return old;
+            }
+            if (old != null) {
+                old.close();
+            }
+            return new PacketLane(generation, run -> proxy.getScheduler().buildTask(this, run).schedule(),
+                    e -> logger.warn("[OpenYSM] Failed to handle a packet of {}: {}", player.getUsername(), e.toString()));
+        });
+        if (lane != null && !lane.add(() -> {
+            if (generationMatches(player, generation)) {
+                task.run();
+            }
+        }, ownTask) && !ownTask && currentGeneration(id) == generation) {
+            warnLimited(player, "has " + PacketLane.MAX_WAITING + " YSM packets waiting; dropping what comes on top");
+        }
+    }
+
+    /** @param current the lane of this connection stays */
+    private void closeLane(UUID playerId, long current) {
+        lanes.computeIfPresent(playerId, (id, lane) -> {
+            if (lane.generation == current) {
+                return lane;
+            }
+            lane.close();
+            return null;
+        });
+    }
+
+    private void handleYsmFromClient(Player player, byte[] inner) {
+        if (!isPlayerOnManagedBackend(player)) {
+            return;
+        }
+        int packetId = inner[0] & 0xFF;
         switch (packetId) {
             case BridgeProtocol.C2S_VERSION_CHECK -> {
                 UUID playerId = player.getUniqueId();
+                // A client answers each of our questions once. We ask a few times, and an answer may still be for the last server,
+                // so more than one counts, but not any number: each one has everybody's state sent.
+                Handshakes handshakes = handshakesOf.compute(playerId, (key, old) -> old != null && old.generation() == currentGeneration(playerId)
+                        ? new Handshakes(old.generation(), old.count() + 1) : new Handshakes(currentGeneration(playerId), 1));
+                if (handshakes.count() > MAX_HANDSHAKES) {
+                    return;
+                }
                 readyClients.add(playerId);
+                skinOnly.remove(playerId);
                 // The editor command stays hidden unless the proxy explicitly authorizes this connection.
                 // This is only a UI affordance; every incoming editor request is checked again below.
                 boolean npcAdmin = player.hasPermission("openysm.npc.admin");
@@ -937,6 +1385,14 @@ public final class OpenYSMVelocityBridge {
             case BridgeProtocol.M2P_HELLO -> {
                 int proto = YsmWire.readVarInt(data, offset);
                 String name = YsmWire.readUtf(data, offset);
+                // Companions since 2026-12-29 say which start of the backend this is. After another start the entity ids that the
+                // NPCs had belong to somebody else.
+                UUID startId = readUuid(data, offset);
+                UUID lastStart = startId == null ? null : companionStarts.put(serverKey(server), startId);
+                boolean restarted = lastStart != null && !lastStart.equals(startId);
+                if (restarted) {
+                    dropNpcStates(server);
+                }
                 if (proto >= BridgeProtocol.COMPANION_PROTO_VERSION) {
                     npcCapableServers.add(serverKey(server));
                 } else {
@@ -950,7 +1406,7 @@ public final class OpenYSMVelocityBridge {
                 // trigger a re-broadcast), so only the first hello in a while gets the full request.
                 long now = System.currentTimeMillis();
                 Long previous = lastHelloMillis.put(serverKey(server), now);
-                if (previous == null || now - previous > HELLO_REFRESH_MILLIS) {
+                if (restarted || previous == null || now - previous > HELLO_REFRESH_MILLIS) {
                     logger.info("[OpenYSM] Companion connected from backend '{}' (proto {})", name, proto);
                     sendCompanion(server, buildRequestEntityIds());
                     if (proto >= BridgeProtocol.COMPANION_PROTO_VERSION) {
@@ -969,11 +1425,11 @@ public final class OpenYSMVelocityBridge {
             case BridgeProtocol.M2P_ENTITY_ID -> {
                 UUID uuid = readUuid(data, offset);
                 int entityId = YsmWire.readVarInt(data, offset);
-                if (uuid != null && entityId >= 0) {
-                    Integer previousId = entityIds.put(uuid, entityId);
+                if (uuid != null && entityId >= 0 && isOn(uuid, serverKey(server))) { // else it is the id on the server before
+                    Entity entity = new Entity(server, entityId);
                     // Only a new or changed id needs work. A "report everyone" answer repeats the ids we
                     // already know, which must not trigger another announce.
-                    if (previousId == null || previousId != entityId) {
+                    if (!entity.isSame(entityIds.put(uuid, entity))) {
                         proxy.getPlayer(uuid).ifPresent(this::onEntityIdResolved);
                     }
                 }
@@ -981,24 +1437,20 @@ public final class OpenYSMVelocityBridge {
             case BridgeProtocol.M2P_PROJECTILE -> {
                 UUID uuid = readUuid(data, offset);
                 int projectileId = YsmWire.readVarInt(data, offset);
-                proxy.getPlayer(uuid).ifPresent(p -> {
-                    ModelState state = playerModels.get(uuid);
-                    if (state != null) {
-                        broadcastToServer(p, YsmWire.wrap(buildOwnedEntityModelPacket(
-                                BridgeProtocol.S2C_SYNC_PROJECTILE_MODEL, projectileId, state.modelId)), true);
-                    }
-                });
+                ModelState state = uuid == null ? null : playerModels.get(uuid);
+                if (state != null && isOn(uuid, serverKey(server))) {
+                    broadcastAbout(new Entity(server, projectileId), null, YsmWire.wrap(buildOwnedEntityModelPacket(
+                            BridgeProtocol.S2C_SYNC_PROJECTILE_MODEL, projectileId, state.modelId)));
+                }
             }
             case BridgeProtocol.M2P_VEHICLE -> {
                 UUID uuid = readUuid(data, offset);
                 int vehicleId = YsmWire.readVarInt(data, offset);
-                proxy.getPlayer(uuid).ifPresent(p -> {
-                    ModelState state = playerModels.get(uuid);
-                    if (state != null) {
-                        broadcastToServer(p, YsmWire.wrap(buildOwnedEntityModelPacket(
-                                BridgeProtocol.S2C_SYNC_VEHICLE_MODEL, vehicleId, state.modelId)), true);
-                    }
-                });
+                ModelState state = uuid == null ? null : playerModels.get(uuid);
+                if (state != null && isOn(uuid, serverKey(server))) {
+                    broadcastAbout(new Entity(server, vehicleId), null, YsmWire.wrap(buildOwnedEntityModelPacket(
+                            BridgeProtocol.S2C_SYNC_VEHICLE_MODEL, vehicleId, state.modelId)));
+                }
             }
             case BridgeProtocol.M2P_TRACK -> {
                 UUID viewerId = readUuid(data, offset);
@@ -1016,21 +1468,12 @@ public final class OpenYSMVelocityBridge {
                 // YSM model shows instantly instead of vanilla-skin-then-YSM. Live emotes are NOT
                 // replayed here (that would restart the emote+sound from the start for the viewer).
                 // The viewer already has the model cached, so this is just a tiny set-model packet.
-                sendFullStateTo(viewer, tracked);
+                inOrder(tracked, true, () -> sendFullStateTo(viewer, tracked)); // a FORCE or CLEAR at this moment comes before or after it
+                // The viewer's client made a new entity for the player, which knows none of their settings.
+                scheduleSettings(viewer, tracked, SETTINGS_DELAYS_MILLIS);
             }
-            case BridgeProtocol.M2P_FORCE_MODEL -> {
-                UUID uuid = readUuid(data, offset);
-                String modelId = YsmWire.readUtf(data, offset);
-                String textureId = YsmWire.readUtf(data, offset);
-                if (uuid != null && modelId != null && !modelId.isBlank()) {
-                    forceModelFromBackend(uuid, modelId, textureId == null ? "" : textureId);
-                }
-            }
-            case BridgeProtocol.M2P_CLEAR_FORCE -> {
-                UUID uuid = readUuid(data, offset);
-                if (uuid != null) {
-                    clearForcedModel(uuid);
-                }
+            case BridgeProtocol.M2P_FORCE_MODEL, BridgeProtocol.M2P_CLEAR_FORCE -> {
+                // see receiveForce
             }
             case BridgeProtocol.M2P_NPC_STATE -> {
                 int entityId = YsmWire.readVarInt(data, offset);
@@ -1055,10 +1498,7 @@ public final class OpenYSMVelocityBridge {
                 if (entityId >= 0 && npcStates.remove(npcKey(server, entityId)) != null) {
                     // The NPC lost its YSM model (or the entity is gone). Viewers must drop the model now: otherwise they keep
                     // drawing it, and the client's per-UUID state cache even restores it when they re-track the NPC.
-                    byte[] clear = YsmWire.wrap(buildNpcModelClearPacket(entityId));
-                    for (Player viewer : server.getPlayersConnected()) {
-                        sendYsm(viewer, clear);
-                    }
+                    broadcastAbout(new Entity(server, entityId), null, YsmWire.wrap(buildNpcModelClearPacket(entityId)));
                 }
             }
             case BridgeProtocol.M2P_NPC_VIEW -> {
@@ -1079,7 +1519,7 @@ public final class OpenYSMVelocityBridge {
                 npcStates.put(npcKey(server, entityId),
                         new NpcState(entityId, "", modelId, textureId == null ? "" : textureId,
                                 actionName == null ? "" : actionName));
-                sendNpcModelTo(viewer, entityId, modelId, textureId == null ? "" : textureId,
+                sendNpcModelTo(viewer, new Entity(server, entityId), modelId, textureId == null ? "" : textureId,
                         actionName == null ? "" : actionName);
             }
             case BridgeProtocol.M2P_NPC_ACTION_ONCE -> {
@@ -1094,7 +1534,7 @@ public final class OpenYSMVelocityBridge {
                     return;
                 }
                 // Deliberately not written into npcStates and not broadcast: this is one viewer's click.
-                sendYsm(viewer, YsmWire.wrap(buildPlayerAnimationState(entityId, actionName)));
+                sendAbout(new Entity(server, entityId), viewer, YsmWire.wrap(buildPlayerAnimationState(entityId, actionName)));
                 scheduleNpcIdleRestore(server, viewer, entityId, actionName);
             }
             case BridgeProtocol.M2P_NPC_LIST -> handleNpcList(server, data, offset);
@@ -1144,7 +1584,7 @@ public final class OpenYSMVelocityBridge {
             NpcState now = npcStates.get(key);
             if (now != null) {
                 // An empty key clears the action, which shows the plain idle.
-                sendYsm(viewer, YsmWire.wrap(buildPlayerAnimationState(entityId, now.actionName)));
+                sendAbout(new Entity(server, entityId), viewer, YsmWire.wrap(buildPlayerAnimationState(entityId, now.actionName)));
             }
         }, delay, java.util.concurrent.TimeUnit.MILLISECONDS);
     }
@@ -1249,18 +1689,12 @@ public final class OpenYSMVelocityBridge {
             return;
         }
         UUID id = player.getUniqueId();
-        Integer entityId = entityIds.get(id);
-        if (entityId == null) {
-            return;
-        }
-        ModelState pending = pendingForce.remove(id);
-        if (pending != null && pending.modelId != null && !pending.modelId.isBlank()) {
-            forceModel(player, pending.modelId, pending.textureId == null ? "" : pending.textureId);
-        }
-        ModelState state = playerModels.get(id);
-        if (state != null) {
-            state.entityId = entityId;
-        }
+        inOrder(player, true, () -> {
+            applyPendingForce(player);
+            if (!readyClients.contains(id) && (playerModels.containsKey(id) || skinOnly.contains(id))) {
+                broadcastFullState(player); // a game without YSM has no announce: a forced model, or the skin, goes out now
+            }
+        });
         // The entity id is what every model/animation packet is addressed with, so the player's state
         // can go out now (announceNow also waits for the client's handshake).
         requestAnnounce(player, 200L, true);
@@ -1278,7 +1712,7 @@ public final class OpenYSMVelocityBridge {
      * <p>This used to be re-run from five different places (version check, entity id report, end of
      * model sync, resync, backend hello) and each run broadcast to the whole server, so one player
      * joining cost O(players^2) packets and cleared everybody's playing action. At most one announce is
-     * pending per player now, and the {@code full} variant (expressions included) runs once per
+     * pending per arrival now, and the {@code full} variant (for everybody else, too) runs once per
      * connection.</p>
      */
     private void requestAnnounce(Player player, long delayMillis, boolean full) {
@@ -1287,11 +1721,11 @@ public final class OpenYSMVelocityBridge {
         if (gen <= 0L || !isPlayerOnManagedBackend(player)) {
             return;
         }
-        if (!announcePending.add(id)) {
+        if (!announcePending.add(gen)) {
             return;
         }
         proxy.getScheduler().buildTask(this, () -> {
-            announcePending.remove(id);
+            announcePending.remove(gen);
             try {
                 if (!generationMatches(player, gen) || !isPlayerOnManagedBackend(player)) {
                     return;
@@ -1303,7 +1737,14 @@ public final class OpenYSMVelocityBridge {
                 }
                 boolean first = !Long.valueOf(gen).equals(announcedGeneration.get(id));
                 announcedGeneration.put(id, gen);
-                announceNow(player, full || first);
+                inOrder(player, true, () -> announceNow(player, full || first));
+                if (first) {
+                    proxy.getScheduler().buildTask(this, () -> {
+                        if (generationMatches(player, gen)) {
+                            choosingGeneration.put(id, gen);
+                        }
+                    }).delay(Duration.ofMillis(START_MODEL_MILLIS)).schedule();
+                }
             } catch (RuntimeException e) {
                 logger.warn("[OpenYSM] Announce failed for {}: {}", player.getUsername(), e.toString());
             }
@@ -1311,11 +1752,98 @@ public final class OpenYSMVelocityBridge {
     }
 
     private void announceNow(Player player, boolean full) {
+        UUID id = player.getUniqueId();
+        long gen = currentGeneration(id);
+        applyPendingForce(player);
         ensureModelState(player);
-        sendOwnState(player, full);
+        sendOwnState(player);
+        lateNamesRunOut(id, gen);
         replayKnownModelsTo(player);
         replayNpcModelsTo(player);
-        broadcastFullState(player, full);
+        broadcastFullState(player);
+        offerPrivateModel(player);
+        boolean firstAfterSync = Long.valueOf(gen).equals(syncedGeneration.get(id)) && !Long.valueOf(gen).equals(settingsGeneration.put(id, gen));
+        if (firstAfterSync) {
+            scheduleSettings(player, player, SETTINGS_DELAYS_AFTER_SYNC_MILLIS);
+        } else if (full) {
+            scheduleSettings(player, player, SETTINGS_DELAYS_MILLIS);
+        }
+        if (firstAfterSync || full) {
+            for (Player other : player.getCurrentServer().map(conn -> conn.getServer().getPlayersConnected()).orElse(List.of())) {
+                if (other.getUniqueId().equals(id)) {
+                    continue;
+                }
+                if (firstAfterSync) {
+                    scheduleSettings(player, other, SETTINGS_DELAYS_AFTER_SYNC_MILLIS);
+                }
+                if (full) {
+                    scheduleSettings(other, player, SETTINGS_DELAYS_MILLIS);
+                }
+            }
+        }
+    }
+
+    private record SettingsPair(UUID viewer, UUID source) { }
+
+    /** Compared by identity: every run is one of its own. */
+    private static final class SettingsRun {
+        private final long lastAtMillis;
+
+        private SettingsRun(long lastAtMillis) {
+            this.lastAtMillis = lastAtMillis;
+        }
+    }
+
+    /**
+     * Sends the viewer the stored settings of a player (the scripts their model settings ran), at each of the delays. Each time it is
+     * what is stored by then, in order with the player's own packets, so a newer change is never undone. Takes the place of what was
+     * planned for the two before, except that its last time is kept if that is later.
+     */
+    private void scheduleSettings(Player viewer, Player source, long[] delaysMillis) {
+        PersistedState state = persistedStates.get(source.getUniqueId());
+        if (state == null || state.expressionsSnapshot().isEmpty()) {
+            return;
+        }
+        SettingsPair pair = new SettingsPair(viewer.getUniqueId(), source.getUniqueId());
+        long now = System.currentTimeMillis();
+        long lastDelay = delaysMillis[delaysMillis.length - 1];
+        SettingsRun run = settingsRuns.compute(pair, (key, old) ->
+                new SettingsRun(Math.max(now + lastDelay, old == null ? 0L : old.lastAtMillis)));
+        for (long delay : delaysMillis) {
+            sendSettingsLater(viewer, source, pair, run, delay);
+        }
+        long rest = run.lastAtMillis - now;
+        if (rest > lastDelay) {
+            sendSettingsLater(viewer, source, pair, run, rest);
+        }
+        proxy.getScheduler().buildTask(this, () -> settingsRuns.remove(pair, run)).delay(Duration.ofMillis(rest + 1_000L)).schedule();
+    }
+
+    private void sendSettingsLater(Player viewer, Player source, SettingsPair pair, SettingsRun run, long delayMillis) {
+        Runnable send = () -> {
+            if (settingsRuns.get(pair) == run) {
+                inOrder(source, true, () -> sendSettings(viewer, source));
+            }
+        };
+        if (delayMillis <= 0L) {
+            send.run();
+        } else {
+            proxy.getScheduler().buildTask(this, send).delay(Duration.ofMillis(delayMillis)).schedule();
+        }
+    }
+
+    private void sendSettings(Player viewer, Player source) {
+        PersistedState state = persistedStates.get(source.getUniqueId());
+        Entity entity = entityIds.get(source.getUniqueId());
+        if (state == null || entity == null || !viewer.isActive()) {
+            return;
+        }
+        if (savedBeforeForce.containsKey(source.getUniqueId())) {
+            return; // they are for the player's own model; clearForcedModel sends them when the player has it again
+        }
+        for (String expression : state.expressionsSnapshot()) {
+            sendAbout(entity, viewer, YsmWire.wrap(buildExecuteMolangPacket(entity.id, expression)));
+        }
     }
 
     /**
@@ -1338,7 +1866,7 @@ public final class OpenYSMVelocityBridge {
                 continue;
             }
             NpcState npc = entry.getValue();
-            sendNpcModelTo(player, npc.entityId, npc.modelId, npc.textureId, npc.actionName);
+            sendNpcModelTo(player, new Entity(server, npc.entityId), npc.modelId, npc.textureId, npc.actionName);
         }
     }
 
@@ -1349,10 +1877,9 @@ public final class OpenYSMVelocityBridge {
      */
     private void ensureModelState(Player player) {
         UUID id = player.getUniqueId();
-        int entityId = entityId(player);
         if (savedBeforeForce.containsKey(id)) {
             ModelState forced = playerModels.get(id);
-            if (forced != null && forced.modelId != null && entityId >= 0) {
+            if (forced != null && forced.modelId != null && entityIds.containsKey(id)) {
                 applyForcedAppearance(player, forced.modelId, forced.textureId);
             }
             return;
@@ -1366,83 +1893,76 @@ public final class OpenYSMVelocityBridge {
             // every model was deleted. Never fall back to (and persist) the default model now: keep what the
             // player chose; the announce that follows their model sync checks again.
             if (modelId != null && textureId != null) {
-                playerModels.put(id, new ModelState(modelId, textureId, entityId));
+                playerModels.put(id, new ModelState(modelId, textureId));
             }
             return;
         }
-        if (modelId != null && !modelIndex.serverModelById().containsKey(modelId)) {
+        ModelIndex.Listed listed = modelIndex.listed();
+        if (modelId != null && !listed.byId().containsKey(modelId)) {
             // The model file was removed or renamed (for example a duplicate cleanup). If there is a
             // replacement listed in model-aliases.txt, move the player to it instead of resetting them.
             String replacement = modelAliases.get(modelId);
-            if (replacement != null && modelIndex.serverModelById().containsKey(replacement)) {
+            if (replacement != null && listed.byId().containsKey(replacement)) {
                 logger.info("[OpenYSM] {}: model '{}' no longer exists, using '{}' instead", player.getUsername(), modelId, replacement);
                 state.modelId = replacement;
                 savePersisted();
                 modelId = replacement;
             }
         }
-        if (modelId == null || textureId == null || !canUseModel(player, modelId)) {
-            applyDefaultModel(player);
+        boolean deleted = modelId != null && !state.clientLocal && !listed.has(modelId);
+        if (deleted && !modelId.equals(defaultModelId) && !listed.isMissingForNow(modelId)) {
+            logger.info("[OpenYSM] {} wore '{}', which this server does not have any more; back to the default model", player.getUsername(), modelId);
+        }
+        if (modelId == null || textureId == null || deleted || !mayWear(listed, player, modelId, textureId)) {
+            // Neither a file that cannot be read now nor a permission that somebody has to make exact costs the choice of the player.
+            boolean forNow = modelId != null && (deleted ? listed.isMissingForNow(modelId) : authNodes(listed).isUnclear(modelId, player::hasPermission));
+            applyDefaultModel(player, !forNow);
             return;
         }
         ModelState current = playerModels.get(id);
         if (current == null || !modelId.equals(current.modelId) || !textureId.equals(current.textureId)) {
-            playerModels.put(id, new ModelState(modelId, textureId, entityId));
-        } else {
-            current.entityId = entityId;
+            playerModels.put(id, new ModelState(modelId, textureId));
         }
     }
 
     /**
      * Sends the player's own state to their own client: model (with the action they are playing, if it is
-     * one that keeps playing), the molang variables and, in the full variant, their saved expressions.
-     * It never carries a "clear the action" marker; only an actual model change does.
+     * one that keeps playing) and the molang variables. It never carries a "clear the action" marker; only an
+     * actual model change does. The settings follow later, see {@link #scheduleSettings}.
      */
-    private void sendOwnState(Player player, boolean full) {
+    private void sendOwnState(Player player) {
         UUID id = player.getUniqueId();
         ModelState model = playerModels.get(id);
-        int entityId = entityId(player);
-        if (model == null || entityId < 0 || model.modelId == null || model.textureId == null) {
+        Entity entity = entityIds.get(id);
+        if (model == null || entity == null || model.modelId == null || model.textureId == null) {
             return;
         }
-        sendYsm(player, YsmWire.wrap(buildSetModelFor(entityId, model, id)));
+        sendAbout(entity, player, YsmWire.wrap(buildSetModelFor(entity.id, model, id)));
         PersistedState state = persistedStates.get(id);
         if (state == null) {
             return;
         }
-        if (full) {
-            for (String expression : state.expressionsSnapshot()) {
-                sendYsm(player, YsmWire.wrap(buildExecuteMolangPacket(entityId, expression)));
-            }
-        }
-        byte[] molang = buildMolangStatePacket(entityId, state);
+        byte[] molang = buildMolangStatePacket(entity.id, state);
         if (molang != null) {
-            sendYsm(player, YsmWire.wrap(molang));
+            sendAbout(entity, player, YsmWire.wrap(molang));
         }
     }
 
     /**
      * Sends {@code source}'s full YSM state to every other handshaked player on its backend. The source's
-     * own client is served by {@link #sendOwnState}. The full variant also sends the saved expressions
-     * (appearance toggles the owner configured).
+     * own client is served by {@link #sendOwnState}. The settings follow later, see {@link #scheduleSettings}.
      */
-    private void broadcastFullState(Player source, boolean full) {
-        Optional<ServerConnection> conn = source.getCurrentServer();
-        if (conn.isEmpty()) {
+    private void broadcastFullState(Player source) {
+        UUID sourceId = source.getUniqueId();
+        Entity entity = entityIds.get(sourceId);
+        if (entity == null) {
             return;
         }
-        UUID sourceId = source.getUniqueId();
-        int entityId = entityId(source);
-        PersistedState state = persistedStates.get(sourceId);
-        List<String> expressions = full && state != null && entityId >= 0 ? state.expressionsSnapshot() : List.of();
-        for (Player target : conn.get().getServer().getPlayersConnected()) {
+        for (Player target : entity.server.getPlayersConnected()) {
             if (target.getUniqueId().equals(sourceId)) {
                 continue;
             }
             sendFullStateTo(target, source);
-            for (String expression : expressions) {
-                sendYsm(target, YsmWire.wrap(buildExecuteMolangPacket(entityId, expression)));
-            }
         }
     }
 
@@ -1458,7 +1978,7 @@ public final class OpenYSMVelocityBridge {
         out.write(BridgeProtocol.S2C_VERSION_CHECK);
         YsmWire.writeUtf(out, BridgeProtocol.YSM_VERSION);
         YsmWire.writeUtf(out, BridgeProtocol.YSM_BRAND);
-        out.write(allowUpload ? 1 : 0);
+        out.write(0); // no uploads, whatever the settings say: with a 1 the client shows a button that does nothing
         sendYsmRaw(player, YsmWire.wrap(out.toByteArray()));
     }
 
@@ -1496,25 +2016,48 @@ public final class OpenYSMVelocityBridge {
         }
         SyncSession existing = syncSessions.get(id);
         if (existing != null && existing.isInFlight()) {
+            if (reason == ResyncQueue.Reason.JOIN && existing.carriedOver && existing.step == 2) {
+                // The client got the list of the last server. Its answer may be lost, then it is ready for the new one now. If it is
+                // still looking for its models, it does not take this, and its answer to the old list still counts.
+                return sendHello(player, existing) ? ResyncQueue.Result.STARTED : ResyncQueue.Result.RETRY;
+            }
             // Let the running sync finish first; the queue retries shortly (and gives up after 30 s).
             return ResyncQueue.Result.RETRY;
         }
-        if (reason.skippable() && !indexWouldDiffer(player)) {
+        if (reason.skippable() && !(reason == ResyncQueue.Reason.VISIBILITY ? lacksWornModel(player) : indexWouldDiffer(player))) {
             return ResyncQueue.Result.SKIPPED;
         }
         return beginModelSync(player) ? ResyncQueue.Result.STARTED : ResyncQueue.Result.SKIPPED;
     }
 
-    /** True when the index this player would get now is not the one they were last sent. */
+    /**
+     * True when the client should get another index than the one it was last sent. Not so because a private model in it is not worn any
+     * more: a client forgets what is not in its index, and would have to load it again when the owner puts it on after a match.
+     */
     private boolean indexWouldDiffer(Player player) {
         SentIndex sent = lastSentIndex.get(player.getUniqueId());
         if (sent == null) {
             return true;
         }
-        return sent.fingerprint != indexFingerprint(allowedModels(player));
+        return sent.fingerprint != indexFingerprint(permittedModels(player)) || lacksWornModel(player);
     }
 
-    /** Hash of what the player's index contains (visible models + folder covers). */
+    /** True when somebody on the player's server wears a model that was not in the last index, or is another one now. That others are not worn any more does not matter. */
+    private boolean lacksWornModel(Player player) {
+        SentIndex sent = lastSentIndex.get(player.getUniqueId());
+        if (sent == null) {
+            return true;
+        }
+        for (String modelId : modelsInUseOnSameServer(player)) {
+            ModelIndex.ServerModelEntry model = modelIndex.serverModelById().get(modelId);
+            if (model != null && !ModelIndex.cacheName(model.hash1(), model.hash2()).equals(sent.files.get(modelId))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Hash of these models and the folder covers. */
     private long indexFingerprint(List<ModelIndex.ServerModelEntry> visible) {
         long h = 1125899906842597L;
         for (ModelIndex.ServerModelEntry model : visible) {
@@ -1541,8 +2084,21 @@ public final class OpenYSMVelocityBridge {
         if (existing != null && existing.isInFlight()) {
             return false;
         }
-        SyncSession session = new SyncSession();
-        syncSessions.put(player.getUniqueId(), session);
+        return sendHello(player, null);
+    }
+
+    /** @param unanswered the sync that this one replaces because the client did not answer; an answer to it still counts */
+    private boolean sendHello(Player player, SyncSession unanswered) {
+        SyncSession session = new SyncSession(player, currentGeneration(player.getUniqueId()), unanswered);
+        if (unanswered == null) {
+            syncSessions.put(player.getUniqueId(), session);
+        } else {
+            synchronized (unanswered) { // its request may be read at this moment, see takeRequest
+                if (unanswered.step >= 3 || !syncSessions.replace(player.getUniqueId(), unanswered, session)) {
+                    return false;
+                }
+            }
+        }
         session.step = 1;
         int garbageLen = 16 + session.random.nextInt(48);
         byte[] garbage = YsmWire.randomBytes(session.random, garbageLen);
@@ -1552,8 +2108,10 @@ public final class OpenYSMVelocityBridge {
         try {
             YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(payload.toByteArray(), YsmCrypt.publicKey, true);
             session.key1 = result.nextKey();
-            sendModelSyncPayload(player, result.data());
-            logger.info("[OpenYSM] Started model sync for {} with {} models", player.getUsername(), modelIndex.serverModels().size());
+            sendSync(session, result.data());
+            if (unanswered == null) {
+                logger.info("[OpenYSM] Started model sync for {} with {} models", player.getUsername(), modelIndex.serverModels().size());
+            }
             return true;
         } catch (Exception e) {
             logger.warn("[OpenYSM] Failed to start model sync for {}: {}", player.getUsername(), e.getMessage());
@@ -1563,14 +2121,45 @@ public final class OpenYSMVelocityBridge {
     }
 
     private void handleModelSync(Player player, byte[] encrypted) {
-        SyncSession session = syncSessions.get(player.getUniqueId());
-        if (session == null || encrypted.length == 0) {
+        SyncSession current = syncSessions.get(player.getUniqueId());
+        if (current == null || encrypted.length == 0) {
             return;
         }
+        SyncSession session = current;
+        byte[] decrypted;
+        try {
+            decrypted = session.read(encrypted);
+            while (decrypted == null && session.unanswered != null) {
+                session = session.unanswered;
+                if (session.step == 2) { // a request that took long: the client does not know of the hellos after the list it is for
+                    decrypted = session.read(encrypted);
+                }
+            }
+            if (decrypted == null && current.newer != null) { // the request and the hello crossed, and now the client goes on with the hello
+                session = current.newer;
+                decrypted = session.read(encrypted);
+            }
+        } catch (Exception e) {
+            if (++current.unreadable >= MAX_UNREADABLE_PACKETS && syncSessions.remove(player.getUniqueId(), current)) {
+                logger.warn("[OpenYSM] Model sync with {} stopped: {} packets that cannot be read", player.getUsername(), current.unreadable);
+            }
+            return;
+        }
+        if (decrypted == null) {
+            return; // whole, but for no sync that is known here: a released client also answers what it only takes for a hello
+        }
+        if (session != current) {
+            if (!syncSessions.replace(player.getUniqueId(), current, session)) {
+                return;
+            }
+            if (session != current.newer) {
+                session.newer = current; // the client may have its hello by now
+            }
+        }
+        session.generation = current.generation;
         session.touch();
         try {
             if (session.step == 1) {
-                byte[] decrypted = YsmCrypt.decrypt(encrypted, session.key1);
                 if (decrypted.length < 56) {
                     return;
                 }
@@ -1584,24 +2173,45 @@ public final class OpenYSMVelocityBridge {
                 session.step = 2;
                 sendModelIndex(player, session);
             } else if (session.step == 2) {
-                byte[] decrypted = YsmCrypt.decrypt(encrypted, session.key1);
                 int[] offset = {0};
                 YsmWire.skipGarbageHeader(decrypted, offset);
                 if (offset[0] >= decrypted.length || decrypted[offset[0]++] != 0x04) {
                     return;
                 }
                 int count = YsmWire.readVarInt(decrypted, offset);
+                if (count < 0 || count > session.indexedFiles.size()) {
+                    warnLimited(player, "asked for " + count + " models with " + session.indexedFiles.size() + " in its index; ignored");
+                    return;
+                }
                 List<String> requested = new ArrayList<>();
                 for (int i = 0; i < count; i++) {
                     long hash1 = YsmWire.readVarLong(decrypted, offset);
                     long hash2 = YsmWire.readVarLong(decrypted, offset);
                     requested.add(String.format("%016x%016x", hash1, hash2));
                 }
-                session.step = 3;
-                sendRequestedModelChunks(player, session, requested);
+                if (!takeRequest(player.getUniqueId(), session)) {
+                    return;
+                }
+                sendRequestedModelChunks(player, session, orderRequestedModels(player, session, requested));
             }
         } catch (Exception e) {
-            logger.warn("[OpenYSM] Model sync error for {}: {}", player.getUsername(), e.getMessage());
+            warnLimited(player, "has a model sync error: " + e);
+        }
+    }
+
+    /** From here on nothing takes the place of this sync. A hello that did so while its request was being read is remembered. */
+    private boolean takeRequest(UUID id, SyncSession session) {
+        synchronized (session) {
+            for (SyncSession now; (now = syncSessions.get(id)) != session; ) {
+                if (now == null || !now.follows(session)) {
+                    return false;
+                }
+                if (syncSessions.replace(id, now, session)) {
+                    session.newer = now;
+                }
+            }
+            session.step = 3;
+            return true;
         }
     }
 
@@ -1614,8 +2224,15 @@ public final class OpenYSMVelocityBridge {
         payload.writeBytes(modelIndex.serverKey());
         payload.writeBytes(session.clientKey);
 
-        List<ModelIndex.ServerModelEntry> allowed = allowedModels(player);
-        lastSentIndex.put(player.getUniqueId(), new SentIndex(indexFingerprint(allowed)));
+        List<ModelIndex.ServerModelEntry> permitted = permittedModels(player); // one look: a reload may end at any moment
+        long fingerprint = indexFingerprint(permitted);
+        List<ModelIndex.ServerModelEntry> allowed = allowedModels(player, permitted);
+        lastSentIndex.compute(player.getUniqueId(), (id, before) -> new SentIndex(fingerprint, allowed, before));
+        Set<String> indexedFiles = new java.util.HashSet<>();
+        for (ModelIndex.ServerModelEntry model : allowed) {
+            indexedFiles.add(String.format("%016x%016x", model.hash1(), model.hash2()));
+        }
+        session.indexedFiles = indexedFiles;
         YsmWire.writeVarInt(payload, allowed.size());
         for (ModelIndex.ServerModelEntry model : allowed) {
             YsmWire.writeVarLong(payload, model.hash1());
@@ -1626,7 +2243,7 @@ public final class OpenYSMVelocityBridge {
             YsmWire.writeVarInt(payload, 32);
         }
 
-        List<ModelIndex.PackEntry> packs = modelIndex.modelPacks();
+        List<ModelIndex.PackEntry> packs = modelIndex.modelPacks().stream().filter(pack -> pack.isFor(allowed)).toList();
         YsmWire.writeVarInt(payload, packs.size());
         for (ModelIndex.PackEntry pack : packs) {
             YsmWire.writeUtf(payload, pack.path());
@@ -1658,116 +2275,272 @@ public final class OpenYSMVelocityBridge {
             }
         }
         YsmWire.writeVarInt(payload, 0);
+        List<byte[]> sums = java.util.Arrays.asList(allowed.stream().map(modelIndex::contentSum).toArray(byte[][]::new));
+        if (!ContentSums.append(payload, sums) && !sumsLeftOutReported.getAndSet(true)) {
+            logger.info("[OpenYSM] The model list with all icons is {} KB; the sums of the models do not fit into the packet and are left out", payload.size() / 1024);
+        }
 
         YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(payload.toByteArray(), session.clientNextKey, false);
-        sendModelSyncPayload(player, result.data());
+        sendSync(session, result.data());
         logger.info("[OpenYSM] Sent {}/{} models to {}", allowed.size(), modelIndex.serverModels().size(), player.getUsername());
     }
 
+    /**
+     * The models this client asked for, limited to the index it was sent (a client cannot fetch a model it was not
+     * offered by guessing its hash) and without repeats, ordered so that what the player will see first arrives
+     * first: its own model, then models worn on its backend, then the rest in the client's order.
+     */
+    private List<String> orderRequestedModels(Player player, SyncSession session, List<String> requested) {
+        Set<String> wanted = new java.util.LinkedHashSet<>();
+        int dropped = 0;
+        for (String fileName : requested) {
+            if (session.indexedFiles.contains(fileName)) {
+                wanted.add(fileName);
+            } else {
+                dropped++;
+            }
+        }
+        if (dropped > 0) {
+            logger.warn("[OpenYSM] Dropped {} model requests from {} that were not in its index", dropped, player.getUsername());
+        }
+        List<String> ordered = new ArrayList<>(wanted.size());
+        // On a first join the proxy has not recorded what the player wears yet: use the saved model, else the default one.
+        ModelState own = playerModels.get(player.getUniqueId());
+        PersistedState saved = persistedStates.get(player.getUniqueId());
+        String ownModel = own != null && own.modelId != null ? own.modelId
+                : saved != null && saved.modelId != null ? saved.modelId : defaultModelId;
+        if (!modelIndex.serverModelById().containsKey(ownModel)) {
+            ownModel = defaultModelId; // a saved model that was removed from the server: the player will wear the default
+        }
+        addWornModel(ownModel, wanted, ordered);
+        for (String modelId : modelsInUseOnSameServer(player)) {
+            addWornModel(modelId, wanted, ordered);
+        }
+        int worn = ordered.size();
+        ordered.addAll(wanted);
+        if (worn > 0) {
+            logger.info("[OpenYSM] Sending {} worn models first to {} ({} requested)", worn, player.getUsername(), ordered.size());
+        }
+        return ordered;
+    }
+
+    private void addWornModel(String modelId, Set<String> wanted, List<String> ordered) {
+        if (modelId == null) {
+            return;
+        }
+        ModelIndex.ServerModelEntry entry = modelIndex.serverModelById().get(modelId);
+        if (entry == null) {
+            return;
+        }
+        String fileName = String.format("%016x%016x", entry.hash1(), entry.hash2());
+        if (wanted.remove(fileName)) {
+            ordered.add(fileName);
+        }
+    }
+
     private void sendRequestedModelChunks(Player player, SyncSession session, List<String> requested) {
-        Path cacheDir = modelIndex.cacheServerDir();
-        transferExecutor.execute(() -> {
-            // Backpressure: resolve the player's Netty channel so we can wait for the outbound
-            // buffer to drain. The bandwidth throttle alone only limits the ENQUEUE rate; if the
-            // client downloads slower than that, every queued chunk sits in Netty direct memory.
-            // With ~100 models per first join this exhausted -XX:MaxDirectMemorySize (2 GiB) and
-            // made the proxy kick every player with OutOfDirectMemoryError.
-            io.netty.channel.Channel channel = nettyChannel(player);
-            if (channel == null) {
-                logger.warn("[OpenYSM] Could not resolve netty channel for {}; using conservative send rate", player.getUsername());
-            }
-            boolean aborted = false;
-            outer:
-            for (String fileName : requested) {
-                if (!player.isActive() || !isPlayerOnManagedBackend(player)) {
-                    aborted = true;
-                    break;
-                }
-                Path file = cacheDir.resolve(fileName);
-                if (!Files.isRegularFile(file)) {
-                    continue;
-                }
-                // Read the file one chunk at a time instead of loading it whole: cache files go up to
-                // 32 MB, and a whole-file array per request is exactly the kind of allocation that makes
-                // the proxy's garbage collector work hard while other players are playing.
-                try (FileChannel source = FileChannel.open(file, StandardOpenOption.READ)) {
-                    long fileSize = source.size();
-                    if (fileSize <= 0L || fileSize > Integer.MAX_VALUE) {
-                        continue;
+        ModelTransfers.Line line = lineOf(session);
+        // Without a channel only the speed limit keeps chunks from piling up in the proxy's memory.
+        double bytesPerSecond = session.channel == null ? Math.min(BLIND_BYTES_PER_SECOND, modelSyncPlayerBytesPerSecond) : modelSyncPlayerBytesPerSecond;
+        session.download = transfers.start(player.getUsername(), requested, line,
+                (hash1, hash2, fileSize, offset, piece) -> pieceOf(session, hash1, hash2, fileSize, offset, piece), bytesPerSecond, complete -> {
+                    // only drop the session if it is still ours (a newer sync may have replaced it)
+                    SyncSession newer = complete ? session.newer : null;
+                    if (newer != null) {
+                        newer.generation = session.generation;
+                        newer.touch();
+                        newer.leftOver = !session.filesEnded; // else the client gave up its files before they came, and has to ask again
                     }
-                    int totalSize = (int) fileSize;
-                    int chunkCount = (totalSize + MAX_CHUNK_SIZE - 1) / MAX_CHUNK_SIZE;
-                    int chunkSize = (totalSize + chunkCount - 1) / chunkCount;
-                    long hash1 = Long.parseUnsignedLong(fileName.substring(0, 16), 16);
-                    long hash2 = Long.parseUnsignedLong(fileName.substring(16, 32), 16);
-                    for (int offset = 0; offset < totalSize; offset += chunkSize) {
-                        int length = Math.min(chunkSize, totalSize - offset);
-                        byte[] chunk = readChunk(source, offset, length);
-                        int garbageLen = 16 + session.random.nextInt(48);
-                        ByteArrayOutputStream payload = new ByteArrayOutputStream(length + 128);
-                        YsmWire.writeGarbageHeader(payload, garbageLen, YsmWire.randomBytes(session.random, garbageLen));
-                        YsmWire.writeVarInt(payload, 5);
-                        YsmWire.writeVarLong(payload, hash1);
-                        YsmWire.writeVarLong(payload, hash2);
-                        YsmWire.writeVarInt(payload, totalSize);
-                        YsmWire.writeVarInt(payload, offset);
-                        YsmWire.writeVarInt(payload, length);
-                        payload.write(chunk, 0, length);
-                        byte[] encrypted = YsmCrypt.encrypt(payload.toByteArray(), session.key1, false).data();
-                        if (!awaitWritable(channel, player, session)) {
-                            aborted = true;
-                            break outer;
-                        }
-                        throttle(encrypted.length, session);
-                        if (channel == null) {
-                            // No writability signal available: cap at ~4 MiB/s so the outbound
-                            // buffer cannot grow unbounded.
-                            Thread.sleep(Math.max(1L, encrypted.length / 4096L));
-                        }
-                        session.touch();
-                        sendModelSyncPayload(player, encrypted);
+                    if (!(newer == null ? syncSessions.remove(player.getUniqueId(), session) : syncSessions.replace(player.getUniqueId(), session, newer)) || !complete) {
+                        return;
                     }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    aborted = true;
-                    break;
-                } catch (Exception e) {
-                    logger.warn("[OpenYSM] Failed to send cache {} to {}: {}", fileName, player.getUsername(), e.getMessage());
-                }
-            }
-            // only drop the session if it is still ours (a newer sync may have replaced it)
-            syncSessions.remove(player.getUniqueId(), session);
-            if (aborted) {
+                    if (generationMatches(player, session.generation)) {
+                        syncedGeneration.put(player.getUniqueId(), session.generation);
+                        lateNamesRunOut(player.getUniqueId(), session.generation);
+                    }
+                    // A player who joins after others downloads the models but never receives a fresh set-model
+                    // packet for the players already online once it can actually render them, so it would see
+                    // them as the default model. Announce again once the download is done.
+                    requestAnnounce(player, 2000L, false);
+                    scheduleSettingsOfNewModels(player, session.generation);
+                    if (indexWouldDiffer(player)) {
+                        // The list changed, or the player changed server, while the client looked for its models or loaded them. Looking
+                        // alone can take longer than the queue waits with a reload.
+                        scheduleModelSync(player, lastSentIndex.containsKey(player.getUniqueId()) ? ResyncQueue.Reason.RELOAD : ResyncQueue.Reason.NEXT_SERVER, 1_000L);
+                    }
+                });
+    }
+
+    /**
+     * A private model may come long after its owner was announced. The client puts it on without the settings, which it has run on the
+     * default model by then, so they are sent again.
+     */
+    private void scheduleSettingsOfNewModels(Player viewer, long generation) {
+        SentIndex sent = lastSentIndex.get(viewer.getUniqueId());
+        Set<String> added = sent == null ? Set.of() : sent.takeNew();
+        if (added.isEmpty()) {
+            return;
+        }
+        proxy.getScheduler().buildTask(this, () -> {
+            if (!generationMatches(viewer, generation)) {
                 return;
             }
-            // A player who joins after others downloads the models but never receives a fresh set-model
-            // packet for the players already online once it can actually render them, so it would see
-            // them as the default model. Announce again once the download is done.
-            requestAnnounce(player, 2000L, false);
+            for (Player source : viewer.getCurrentServer().map(conn -> conn.getServer().getPlayersConnected()).orElse(List.of())) {
+                ModelState worn = playerModels.get(source.getUniqueId());
+                if (worn != null && worn.modelId != null && added.contains(worn.modelId)) {
+                    scheduleSettings(viewer, source, SETTINGS_DELAYS_AFTER_SYNC_MILLIS);
+                }
+            }
+        }).delay(Duration.ofMillis(2_100L)).schedule(); // after the announce
+    }
+
+    private static byte[] pieceOf(SyncSession session, long hash1, long hash2, int fileSize, int offset, byte[] piece) throws Exception {
+        int garbageLen = 16 + session.random.nextInt(48);
+        ByteArrayOutputStream payload = new ByteArrayOutputStream(piece.length + 128);
+        YsmWire.writeGarbageHeader(payload, garbageLen, YsmWire.randomBytes(session.random, garbageLen));
+        YsmWire.writeVarInt(payload, 5);
+        YsmWire.writeVarLong(payload, hash1);
+        YsmWire.writeVarLong(payload, hash2);
+        YsmWire.writeVarInt(payload, fileSize);
+        YsmWire.writeVarInt(payload, offset);
+        YsmWire.writeVarInt(payload, piece.length);
+        payload.writeBytes(piece);
+        return syncPacket(YsmCrypt.encrypt(payload.toByteArray(), session.key1, false).data());
+    }
+
+    private static byte[] syncPacket(byte[] encrypted) {
+        ByteArrayOutputStream inner = new ByteArrayOutputStream(encrypted.length + 1);
+        inner.write(BridgeProtocol.S2C_MODEL_SYNC);
+        inner.writeBytes(encrypted);
+        return YsmWire.wrap(inner.toByteArray());
+    }
+
+    /**
+     * Where the packets of a sync go out. They are written on the network thread of the player's connection, together with the look
+     * whether the player is on a server: Velocity takes the server away on that thread before it tells the client to change over. So a
+     * packet has either gone out while the client could read it, and then arrives, or it is known to be left.
+     */
+    private ModelTransfers.Line lineOf(SyncSession session) {
+        Player player = session.player;
+        return (packets, result) -> {
+            io.netty.channel.Channel channel = session.channel;
+            Runnable write = () -> {
+                int sent = 0;
+                ModelTransfers.LineState state = lineState(session);
+                while (state == ModelTransfers.LineState.READY && sent < packets.size()) {
+                    player.sendPluginMessage(ysmChannel, packets.get(sent++));
+                    state = lineState(session);
+                }
+                session.touch();
+                result.done(sent, state);
+            };
+            if (channel == null) {
+                write.run();
+                return;
+            }
+            try {
+                channel.eventLoop().execute(write);
+            } catch (java.util.concurrent.RejectedExecutionException e) {
+                result.done(0, ModelTransfers.LineState.GONE);
+            }
+        };
+    }
+
+    private ModelTransfers.LineState lineState(SyncSession session) {
+        if (!session.player.isActive() || syncSessions.get(session.player.getUniqueId()) != session) {
+            return ModelTransfers.LineState.GONE;
+        }
+        if (!isPlayerOnManagedBackend(session.player)) {
+            return ModelTransfers.LineState.AWAY;
+        }
+        // Chunks go out only as fast as the client really takes them. With ~100 models per first join everything
+        // else ended in Netty's direct memory: -XX:MaxDirectMemorySize ran out and the proxy kicked every player.
+        return session.channel == null || session.channel.isWritable() ? ModelTransfers.LineState.READY : ModelTransfers.LineState.FULL;
+    }
+
+    /** A hello or an index: once the player is on a server and the line is free. */
+    private void sendSync(SyncSession session, byte[] encrypted) {
+        sendWhenPossible(session, List.of(syncPacket(encrypted)));
+    }
+
+    private void sendWhenPossible(SyncSession session, List<byte[]> packets) {
+        lineOf(session).send(packets, (sent, state) -> {
+            if (sent < packets.size() && state != ModelTransfers.LineState.GONE && !scheduler.isShutdown()) {
+                scheduler.schedule(() -> sendWhenPossible(session, packets.subList(sent, packets.size())), 50L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }
         });
     }
 
-    private static byte[] readChunk(FileChannel source, int offset, int length) throws java.io.IOException {
-        ByteBuffer buffer = ByteBuffer.allocate(length);
-        long position = offset;
-        while (buffer.hasRemaining()) {
-            int read = source.read(buffer, position);
-            if (read < 0) {
-                throw new java.io.IOException("cache file ended early while it was being sent");
+    /**
+     * Starts syncs again whose client does not answer. What a client sends while it is between two servers gets lost, and a released
+     * client takes a hello only when it waits for nothing else, so without this it would never get another list or model.
+     */
+    private void watchSyncs() {
+        for (Map.Entry<UUID, SyncSession> entry : syncSessions.entrySet()) {
+            try {
+                watchSync(entry.getKey(), entry.getValue());
+            } catch (RuntimeException e) {
+                logger.warn("[OpenYSM] Model sync error for {}: {}", entry.getValue().player.getUsername(), e.toString());
             }
-            position += read;
         }
-        return buffer.array();
     }
 
-    /** Paces a chunk against the global download budget and this player's own budget. */
-    private void throttle(int bytes, SyncSession session) throws InterruptedException {
-        long waitGlobal = globalBytes.reserve(bytes);
-        long waitPlayer = session.limiter.reserve(bytes);
-        long waitNanos = Math.max(waitGlobal, waitPlayer);
-        if (waitNanos > 0L) {
-            Thread.sleep(waitNanos / 1_000_000L, (int) (waitNanos % 1_000_000L));
+    private void watchSync(UUID id, SyncSession session) {
+        if (session.step >= 3 || !readyClients.contains(id)) {
+            return;
         }
+        if (!isPlayerOnManagedBackend(session.player)) {
+            session.touch();
+            return;
+        }
+        long patience = session.step == 2 ? requestAnswerMillis : helloAnswerMillis * Math.min(6, 1 + session.attempt / 2) + session.extraPatienceMillis;
+        if (System.currentTimeMillis() - session.lastActivityMillis < patience) {
+            return;
+        }
+        if (session.leftOver && session.step == 1) { // the client did not take that hello, and it has its list
+            syncSessions.remove(id, session);
+            return;
+        }
+        if (session.attempt >= MAX_SYNC_ATTEMPTS) {
+            if (syncSessions.remove(id, session)) {
+                lastSentIndex.remove(id);
+                logger.warn("[OpenYSM] {} did not answer {} model sync attempts", session.player.getUsername(), session.attempt);
+            }
+            return;
+        }
+        if (!sendHello(session.player, session) || session.step == 2) {
+            return;
+        }
+        SyncSession next = syncSessions.get(id);
+        SyncSession lost = session.unanswered;
+        while (lost != null && lost.step != 2) {
+            lost = lost.unanswered;
+        }
+        // not while the client may still be looking for its models: it would take the empty files for the answer to its request
+        if (next != null && lost != null && session.unanswered != lost && !lost.filesEnded
+                && System.currentTimeMillis() - lost.lastActivityMillis >= requestAnswerMillis) {
+            lost.filesEnded = true;
+            endLostRequest(next, lost);
+        }
+    }
+
+    /**
+     * The client got a list and at least two hellos after it, and answered nothing: what it asked for got lost, and a released client waits for
+     * those files for good. A file of no bytes ends the wait for each of them; with the next hello the client asks for them again.
+     */
+    private void endLostRequest(SyncSession next, SyncSession lost) {
+        List<byte[]> packets = new ArrayList<>();
+        try {
+            for (String name : lost.indexedFiles) {
+                packets.add(pieceOf(lost, Long.parseUnsignedLong(name.substring(0, 16), 16), Long.parseUnsignedLong(name.substring(16), 16), 0, 0, new byte[0]));
+            }
+        } catch (Exception e) {
+            logger.warn("[OpenYSM] Model sync error for {}: {}", next.player.getUsername(), e.toString());
+            return;
+        }
+        // the client takes about 60 ms for each of them, and is back at the start each time the last one is through
+        next.extraPatienceMillis = packets.size() * 70L;
+        sendWhenPossible(next, packets);
     }
 
     /**
@@ -1794,42 +2567,6 @@ public final class OpenYSMVelocityBridge {
         }
     }
 
-    /**
-     * Block the sync thread until the channel's outbound buffer is below the high watermark.
-     * This is what actually bounds direct-memory usage during model sync: chunks are only
-     * enqueued as fast as the client really downloads them. Returns false if the player
-     * disconnected, the channel died, or the client stalled for over a minute.
-     */
-    private boolean awaitWritable(io.netty.channel.Channel channel, Player player, SyncSession session) throws InterruptedException {
-        if (channel == null) {
-            return player.isActive();
-        }
-        long deadline = System.currentTimeMillis() + 60_000L;
-        while (!channel.isWritable()) {
-            if (!player.isActive() || !channel.isActive()) {
-                return false;
-            }
-            // waiting for a slow client is not "stuck": keep the session alive so a second sync (which would
-            // use other keys) cannot start while this transfer is still sending
-            session.touch();
-            if (System.currentTimeMillis() > deadline) {
-                logger.warn("[OpenYSM] Model sync to {} stalled for 60s (client not draining); aborting sync", player.getUsername());
-                return false;
-            }
-            Thread.sleep(10L);
-        }
-        return true;
-    }
-
-    private void sendModelSyncPayload(Player player, byte[] encrypted) {
-        ByteArrayOutputStream inner = new ByteArrayOutputStream();
-        inner.write(BridgeProtocol.S2C_MODEL_SYNC);
-        inner.writeBytes(encrypted);
-        // Model sync only runs for clients that initiated the handshake; deliver raw so sync chunks
-        // are never dropped by the ready filter.
-        sendYsmRaw(player, YsmWire.wrap(inner.toByteArray()));
-    }
-
     // =====================================================================================
     // Relays (gameplay packets) — broadcast within the same backend server only
     // =====================================================================================
@@ -1841,52 +2578,139 @@ public final class OpenYSMVelocityBridge {
         if (modelId == null || textureId == null) {
             return;
         }
-        if (savedBeforeForce.containsKey(sender.getUniqueId())) {
-            ModelState forced = playerModels.get(sender.getUniqueId());
-            if (forced != null && forced.modelId != null) {
-                applyForcedAppearance(sender, forced.modelId, forced.textureId);
-            }
+        UUID id = sender.getUniqueId();
+        boolean startModel = isStartModel(id, modelId, textureId);
+        if (savedBeforeForce.containsKey(id)) {
+            answerModelSwitch(sender, 0);
             return;
         }
-        if (!canUseModel(sender, modelId)) {
-            replayPersistedState(sender);
+        if (startModel || !mayWear(sender, modelId, textureId)) {
+            answerModelSwitch(sender, ModelSwitchPacer.REFUSED);
             return;
         }
-        int entityId = entityId(sender);
-        ModelState current = playerModels.get(sender.getUniqueId());
+        ModelState current = playerModels.get(id);
         if (current != null && modelId.equals(current.modelId) && textureId.equals(current.textureId)) {
             // The client states its current model again after every model sync (the handshake after a backend
             // switch, a resync, a reload). Nothing changed: it must not end the action the player is playing,
-            // be written to disk or be broadcast. Only the sender's own copy is refreshed (the action stays),
-            // which also makes the client load its model now that its cache index is ready.
-            if (entityId >= 0) {
-                sendYsm(sender, YsmWire.wrap(buildSetModelFor(entityId, current, sender.getUniqueId())));
+            // be written to disk or be broadcast.
+            answerModelSwitch(sender, 0);
+            return;
+        }
+        PersistedState stored = persistedStates.get(id);
+        if (current != null && modelId.equals(current.modelId) && stored != null && stored.modelId != null && !stored.modelId.equals(modelId)) {
+            // This model was only put on the player until their own can be used again, so it is no choice. A client that has not loaded
+            // the model does not know its textures and may name another one.
+            answerModelSwitch(sender, ModelSwitchPacer.REFUSED);
+            return;
+        }
+        EndedForce ended = endedForces.get(id);
+        if (ended != null && ended.modelIds().contains(modelId) && ended.counts()) {
+            // At the end of each model sync a client names the model it wears. When that was still the forced one, the packet comes
+            // after the end of the match and is no choice. It may name another texture, so only the model counts. Another model that
+            // the player picked before that changes nothing: the packet may be on its way already.
+            answerModelSwitch(sender, ModelSwitchPacer.REFUSED);
+            return;
+        }
+        playerModels.put(id, new ModelState(modelId, textureId));
+        PersistedState persisted = persistedStates.computeIfAbsent(id, key -> new PersistedState());
+        persisted.modelId = modelId;
+        persisted.textureId = textureId;
+        persisted.clientLocal = !isOnServer(modelId);
+        savePersisted();
+        // a different model (or skin) ends whatever action was playing; this is one of the places that clears it on purpose
+        playerActions.remove(id);
+        answerModelSwitch(sender, ModelSwitchPacer.CHANGED);
+    }
+
+    /**
+     * Every client starts a connection with the model "default" and names its current model once when its model sync ends. With
+     * few models, all of them cached, that is about when the announce tells it what the player wears. When the client is
+     * first, the model it names was not chosen by the player and must not replace the stored one.
+     */
+    private boolean isStartModel(UUID id, String modelId, String textureId) {
+        long generation = currentGeneration(id);
+        if (Long.valueOf(generation).equals(choosingGeneration.put(id, generation))) {
+            return false;
+        }
+        PersistedState state = persistedStates.get(id);
+        boolean stored = state != null && state.modelId != null && state.textureId != null;
+        String wornModel = stored ? state.modelId : defaultModelId;
+        return wornModel != null && !wornModel.isBlank()
+                && !(modelId.equals(wornModel) && textureId.equals(stored ? state.textureId : defaultTextureId));
+    }
+
+    /** From the end of the first model sync here and the first announce on, whichever is later. Each of them sets its mark first, so one sees both. */
+    private void lateNamesRunOut(UUID id, long gen) {
+        if (Long.valueOf(gen).equals(syncedGeneration.get(id)) && Long.valueOf(gen).equals(announcedGeneration.get(id))) {
+            endedForces.computeIfPresent(id, (key, ended) -> ended.generation() != gen || ended.until() != Long.MAX_VALUE
+                    ? ended : new EndedForce(ended.modelIds(), gen, System.currentTimeMillis() + LATE_NAME_MILLIS));
+        }
+    }
+
+    /** Tells the clients about a model switch, now or, when the player switches too quickly, once for all switches until then. */
+    private void answerModelSwitch(Player sender, int reason) {
+        UUID id = sender.getUniqueId();
+        ModelSwitchPacer pacer = modelSwitches.computeIfAbsent(id, key -> new ModelSwitchPacer());
+        long delayMillis = pacer.request(reason);
+        if (delayMillis == 0L) {
+            sendModelSwitch(sender, pacer.take());
+        } else if (delayMillis > 0L) {
+            proxy.getScheduler().buildTask(this, () -> inOrder(sender, true, () -> {
+                int reasons = pacer.take();
+                if (modelSwitches.get(id) == pacer && isPlayerOnManagedBackend(sender)) {
+                    sendModelSwitch(sender, reasons);
+                }
+            })).delay(Duration.ofMillis(delayMillis)).schedule();
+        }
+    }
+
+    private void sendModelSwitch(Player sender, int reasons) {
+        UUID id = sender.getUniqueId();
+        ModelState state = playerModels.get(id);
+        if (savedBeforeForce.containsKey(id)) {
+            if (state != null && state.modelId != null) {
+                applyForcedAppearance(sender, state.modelId, state.textureId);
             }
             return;
         }
-        playerModels.put(sender.getUniqueId(), new ModelState(modelId, textureId, entityId));
-        PersistedState persisted = persistedStates.computeIfAbsent(sender.getUniqueId(), id -> new PersistedState());
-        persisted.modelId = modelId;
-        persisted.textureId = textureId;
-        savePersisted();
-        // a different model (or skin) ends whatever action was playing; this is one of the places that clears it on purpose
-        playerActions.remove(sender.getUniqueId());
-        broadcastToServer(sender, YsmWire.wrap(buildSetModelPacket(entityId, modelId, textureId, "")), true);
-        // If the model is private (auth), other players on this server may not have it cached
-        // because their sync index was filtered by their own permission. Push it to them so the
-        // owner's private model is visible to everyone.
-        ModelIndex.ServerModelEntry entry = modelIndex.serverModelById().get(modelId);
+        boolean changed = (reasons & ModelSwitchPacer.CHANGED) != 0;
+        if (state == null || !changed && (reasons & ModelSwitchPacer.REFUSED) != 0) {
+            replayPersistedState(sender);
+            return;
+        }
+        Entity entity = entityIds.get(id);
+        if (entity != null && !changed) {
+            // Only the sender's own copy is refreshed (the action stays), which also makes the client load
+            // its model now that its cache index is ready.
+            sendAbout(entity, sender, YsmWire.wrap(buildSetModelFor(entity.id, state, id)));
+        }
+        if (!changed) {
+            return;
+        }
+        if (entity != null) {
+            broadcastAbout(entity, null, YsmWire.wrap(buildSetModelPacket(entity.id, state.modelId, state.textureId, "")));
+        }
+        offerPrivateModel(sender);
+    }
+
+    /**
+     * If the player wears a private (auth) model, the others on this server may not have it: their list was filtered by their own
+     * permissions. Offer it to them, so that everybody sees it.
+     */
+    private void offerPrivateModel(Player owner) {
+        ModelState state = playerModels.get(owner.getUniqueId());
+        ModelIndex.ServerModelEntry entry = state == null || state.modelId == null ? null : modelIndex.serverModelById().get(state.modelId);
         if (entry != null && entry.auth()) {
-            ensureModelVisibleToOthers(sender, modelId, textureId, entityId);
+            ensureModelVisibleToOthers(owner);
         }
     }
 
     /**
-     * Make {@code ownerModelId} downloadable+visible to every other player on the same backend
+     * Make the model that {@code owner} wears downloadable+visible to every other player on the same backend
      * server: trigger an incremental model sync for them (cached models are not re-downloaded),
      * then re-broadcast the owner's set-model packet once they have had time to fetch it.
      */
-    private void ensureModelVisibleToOthers(Player owner, String ownerModelId, String ownerTextureId, int ownerEntityId) {
+    private void ensureModelVisibleToOthers(Player owner) {
         Optional<ServerConnection> conn = owner.getCurrentServer();
         if (conn.isEmpty()) {
             return;
@@ -1914,13 +2738,17 @@ public final class OpenYSMVelocityBridge {
         long delayMillis = Math.min(25_000L, 4000L + (long) (queued / Math.max(0.2d, resyncPlayersPerSecond) * 1000.0d));
         proxy.getScheduler().buildTask(this, () -> {
             visibilityRebroadcastPending.remove(ownerId);
-            ModelState current = playerModels.get(ownerId);
-            int currentEntityId = entityId(owner);
-            if (current == null || !ownerModelId.equals(current.modelId) || currentEntityId < 0 || !isPlayerOnManagedBackend(owner)) {
-                return;
-            }
-            broadcastToServer(owner, YsmWire.wrap(buildSetModelFor(currentEntityId, current, ownerId)), false);
+            inOrder(owner, true, () -> repeatModelForOthers(owner));
         }).delay(Duration.ofMillis(delayMillis)).schedule();
+    }
+
+    private void repeatModelForOthers(Player owner) {
+        ModelState current = playerModels.get(owner.getUniqueId());
+        Entity entity = entityIds.get(owner.getUniqueId());
+        if (current == null || entity == null) { // whatever the owner wears by now
+            return;
+        }
+        broadcastAbout(entity, owner.getUniqueId(), YsmWire.wrap(buildSetModelFor(entity.id, current, owner.getUniqueId())));
     }
 
     private void relayPlayAnimation(Player sender, byte[] inner) {
@@ -1930,12 +2758,11 @@ public final class OpenYSMVelocityBridge {
         int[] offset = {1};
         int animationIndex = YsmWire.readVarInt(inner, offset);
         String category = YsmWire.readUtf(inner, offset);
-        int entityId = entityId(sender);
         if (animationIndex < 0) {
             // Negative index means "stop the current animation" (also what the client sends when the
             // player walks away from an action while the roulette is unlocked, or when it ends).
             playerActions.remove(sender.getUniqueId());
-            broadcastToServer(sender, YsmWire.wrap(buildPlayerAnimationState(entityId, "")), true);
+            relay(sender, entityId -> buildPlayerAnimationState(entityId, ""));
             return;
         }
         ModelState state = playerModels.get(sender.getUniqueId());
@@ -1952,7 +2779,7 @@ public final class OpenYSMVelocityBridge {
         }
         ensureFollowerMuteState(sender);
         noteAction(sender.getUniqueId(), state.modelId, animationKey);
-        broadcastToServer(sender, YsmWire.wrap(buildPlayerAnimationState(entityId, animationKey)), true);
+        relay(sender, entityId -> buildPlayerAnimationState(entityId, animationKey));
     }
 
     private void relayPlayAnimationByName(Player sender, byte[] inner) {
@@ -1964,7 +2791,7 @@ public final class OpenYSMVelocityBridge {
         ensureFollowerMuteState(sender);
         ModelState state = playerModels.get(sender.getUniqueId());
         noteAction(sender.getUniqueId(), state == null ? null : state.modelId, animationKey);
-        broadcastToServer(sender, YsmWire.wrap(buildPlayerAnimationState(entityId(sender), animationKey)), true);
+        relay(sender, entityId -> buildPlayerAnimationState(entityId, animationKey));
     }
 
     /** Remembers what the player is playing so it can be re-applied after a backend switch. */
@@ -2013,9 +2840,12 @@ public final class OpenYSMVelocityBridge {
         if (expression == null || srcEntityId < 0 || expression.length() > PersistedState.MAX_EXPRESSION_LENGTH) {
             return;
         }
-        int entityId = entityId(sender);
-        if (entityId >= 0) {
-            broadcastToServer(sender, YsmWire.wrap(buildExecuteMolangPacket(entityId, expression)), false);
+        Entity entity = entityIds.get(sender.getUniqueId());
+        if (entity != null) {
+            relaySetting(sender, entity, ClientBudget.settingOf(expression), YsmWire.wrap(buildExecuteMolangPacket(entity.id, expression)), false);
+        }
+        if (savedBeforeForce.containsKey(sender.getUniqueId())) {
+            return; // a setting of the forced model, not of the player's own
         }
         PersistedState state = persistedStates.computeIfAbsent(sender.getUniqueId(), id -> new PersistedState());
         if (state.addExpression(expression)) {
@@ -2044,19 +2874,21 @@ public final class OpenYSMVelocityBridge {
         if (keys.isEmpty()) {
             return;
         }
-        int entityId = entityId(sender);
-        PersistedState persisted = persistedStates.computeIfAbsent(sender.getUniqueId(), id -> new PersistedState());
-        persisted.modelHashId = modelHashId;
-        for (int i = 0; i < keys.size(); i++) {
-            persisted.putMolangVar(keys.get(i), values.get(i));
+        Entity entity = entityIds.get(sender.getUniqueId());
+        if (!savedBeforeForce.containsKey(sender.getUniqueId())) { // else they are settings of the forced model
+            PersistedState persisted = persistedStates.computeIfAbsent(sender.getUniqueId(), id -> new PersistedState());
+            persisted.modelHashId = modelHashId;
+            for (int i = 0; i < keys.size(); i++) {
+                persisted.putMolangVar(keys.get(i), values.get(i));
+            }
+            savePersisted();
         }
-        savePersisted();
-        if (entityId < 0) {
+        if (entity == null) {
             return; // the settings are stored; there is nobody to address the broadcast to yet
         }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write(BridgeProtocol.S2C_PLAYER_STATE);
-        YsmWire.writeVarInt(out, entityId);
+        YsmWire.writeVarInt(out, entity.id);
         YsmWire.writeShort(out, 4096);
         YsmWire.writeInt(out, modelHashId);
         YsmWire.writeVarInt(out, keys.size());
@@ -2064,19 +2896,22 @@ public final class OpenYSMVelocityBridge {
             YsmWire.writeUtf(out, keys.get(i));
             YsmWire.writeFloat(out, values.get(i));
         }
-        broadcastToServer(sender, YsmWire.wrap(out.toByteArray()), true);
+        relaySetting(sender, entity, modelHashId + " " + keys, YsmWire.wrap(out.toByteArray()), true);
     }
 
     private void relayAnimationExpression(Player sender, byte[] inner) {
-        int entityId = entityId(sender);
-        if (entityId < 0 || inner.length > MAX_ANIMATION_EXPRESSION_BYTES) {
+        Entity entity = entityIds.get(sender.getUniqueId());
+        // One count byte and that many floats. The clients make room for as many numbers as the count says, so a wrong one
+        // (a negative one ends their connection) must not reach them.
+        if (entity == null || inner.length < 2 || inner[1] < 0 || inner[1] > MAX_SYNC_ARGUMENTS || inner.length != 2 + inner[1] * 4) {
             return;
         }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write(BridgeProtocol.S2C_ANIMATION_EXPRESSION);
-        YsmWire.writeVarInt(out, entityId);
+        YsmWire.writeVarInt(out, entity.id);
         out.writeBytes(Arrays.copyOfRange(inner, 1, inner.length));
-        broadcastToServer(sender, YsmWire.wrap(out.toByteArray()), true);
+        byte[] payload = YsmWire.wrap(out.toByteArray());
+        relay(sender, entity, payload, budgetOf(sender).allowsSyncRelay(payload.length, receivers(sender)));
     }
 
     private void relaySwingArm(Player sender, byte[] inner) {
@@ -2097,12 +2932,12 @@ public final class OpenYSMVelocityBridge {
         } else {
             mutedFollowers.remove(sender.getUniqueId());
         }
-        broadcastToServer(sender, YsmWire.wrap(buildJoinAnimationFollowPacket(entityId(sender), following)), true);
+        relay(sender, entityId -> buildJoinAnimationFollowPacket(entityId, following));
     }
 
     private void ensureFollowerMuteState(Player sender) {
         if (mutedFollowers.contains(sender.getUniqueId())) {
-            broadcastToServer(sender, YsmWire.wrap(buildJoinAnimationFollowPacket(entityId(sender), true)), true);
+            relay(sender, entityId -> buildJoinAnimationFollowPacket(entityId, true));
         }
     }
 
@@ -2112,11 +2947,14 @@ public final class OpenYSMVelocityBridge {
         }
         UUID id = player.getUniqueId();
         long now = System.currentTimeMillis();
-        Long last = lastClientResync.put(id, now);
+        Long last = lastClientResync.get(id);
         if (last != null && now - last < 5_000L) {
             return; // a client stuck in a resync loop must not turn into a sync storm
         }
+        lastClientResync.put(id, now);
         syncSessions.remove(id);
+        settingsGeneration.remove(id); // the client loads its models again
+        syncedGeneration.remove(id);
         scheduleModelSync(player, ResyncQueue.Reason.CLIENT, 50L);
         requestAnnounce(player, 2000L, false);
     }
@@ -2140,7 +2978,7 @@ public final class OpenYSMVelocityBridge {
             if (source.getUniqueId().equals(targetId)) {
                 continue;
             }
-            sendFullStateTo(target, source);
+            inOrder(source, true, () -> sendFullStateTo(target, source));
         }
     }
 
@@ -2148,10 +2986,8 @@ public final class OpenYSMVelocityBridge {
      * Send {@code source}'s persistent YSM appearance (model + texture + molang feedback vars) to a
      * single {@code target}. Used when a viewer gets the source in view / replays everyone's models.
      *
-     * <p>Deliberately does NOT replay {@code state.expressions}. Those are one-shot molang triggers
-     * (emotes / actions / sounds). Replaying them when a viewer enters range would restart the emote
-     * and its sound from the beginning for that viewer. The model size/shape molang VARS
-     * (modelHashId + molangVars) are persistent appearance state and ARE replayed.</p>
+     * <p>Carries the model size/shape molang VARS (modelHashId + molangVars). The scripts of the model
+     * settings ({@code state.expressions}) go out separately, see {@link #scheduleSettings}.</p>
      *
      * <p>If the source is in the middle of an action that keeps playing (a looping emote or pose), the
      * packet carries it, so a viewer who arrives later, or who just got the source back in view after a
@@ -2161,18 +2997,22 @@ public final class OpenYSMVelocityBridge {
     private void sendFullStateTo(Player target, Player source) {
         UUID sourceId = source.getUniqueId();
         ModelState model = playerModels.get(sourceId);
-        Integer eid = entityIds.get(sourceId);
-        if (model == null || eid == null || model.modelId == null || model.textureId == null) {
+        Entity entity = entityIds.get(sourceId);
+        if (model == null && entity != null && skinOnly.contains(sourceId)) {
+            sendAbout(entity, target, YsmWire.wrap(buildNpcModelClearPacket(entity.id)));
             return;
         }
-        sendYsm(target, YsmWire.wrap(buildSetModelFor(eid, model, sourceId)));
+        if (model == null || entity == null || model.modelId == null || model.textureId == null) {
+            return;
+        }
+        sendAbout(entity, target, YsmWire.wrap(buildSetModelFor(entity.id, model, sourceId)));
         PersistedState state = persistedStates.get(sourceId);
         if (state == null) {
             return;
         }
-        byte[] molang = buildMolangStatePacket(eid, state);
+        byte[] molang = buildMolangStatePacket(entity.id, state);
         if (molang != null) {
-            sendYsm(target, YsmWire.wrap(molang));
+            sendAbout(entity, target, YsmWire.wrap(molang));
         }
     }
 
@@ -2185,112 +3025,154 @@ public final class OpenYSMVelocityBridge {
         ensureModelState(player);
         UUID id = player.getUniqueId();
         ModelState model = playerModels.get(id);
-        int entityId = entityId(player);
-        if (model == null || entityId < 0 || model.modelId == null || model.textureId == null) {
+        Entity entity = entityIds.get(id);
+        if (model == null || entity == null || model.modelId == null || model.textureId == null) {
             return;
         }
         playerActions.remove(id);
-        sendYsm(player, YsmWire.wrap(buildSetModelPacket(entityId, model.modelId, model.textureId, "")));
+        sendAbout(entity, player, YsmWire.wrap(buildSetModelPacket(entity.id, model.modelId, model.textureId, "")));
         PersistedState state = persistedStates.get(id);
         if (state == null) {
             return;
         }
-        byte[] molang = buildMolangStatePacket(entityId, state);
+        byte[] molang = buildMolangStatePacket(entity.id, state);
         if (molang != null) {
-            sendYsm(player, YsmWire.wrap(molang));
+            sendAbout(entity, player, YsmWire.wrap(molang));
         }
     }
 
-    private void applyDefaultModel(Player player) {
+    /** @param forGood also when the player comes back; false while their own model cannot be used for now */
+    private void applyDefaultModel(Player player, boolean forGood) {
         if (savedBeforeForce.containsKey(player.getUniqueId())) {
             return;
         }
         if (defaultModelId == null || defaultModelId.isBlank() || !canUseModel(player, defaultModelId)) {
             return;
         }
-        int entityId = entityId(player);
-        playerModels.put(player.getUniqueId(), new ModelState(defaultModelId, defaultTextureId, entityId));
-        PersistedState state = persistedStates.computeIfAbsent(player.getUniqueId(), id -> new PersistedState());
-        state.modelId = defaultModelId;
-        state.textureId = defaultTextureId;
+        ModelState worn = playerModels.get(player.getUniqueId());
+        if (!forGood && worn != null && defaultModelId.equals(worn.modelId) && defaultTextureId.equals(worn.textureId)) {
+            return; // since the last time; telling everybody again would end what the player is playing
+        }
+        playerModels.put(player.getUniqueId(), new ModelState(defaultModelId, defaultTextureId));
         playerActions.remove(player.getUniqueId());
-        if (entityId >= 0) {
-            broadcastToServer(player, YsmWire.wrap(buildSetModelPacket(entityId, defaultModelId, defaultTextureId, "")), true);
+        Entity entity = entityIds.get(player.getUniqueId());
+        if (entity != null) {
+            broadcastAbout(entity, null, YsmWire.wrap(buildSetModelPacket(entity.id, defaultModelId, defaultTextureId, "")));
         }
-        savePersisted();
+        if (forGood) {
+            PersistedState state = persistedStates.computeIfAbsent(player.getUniqueId(), id -> new PersistedState());
+            state.modelId = defaultModelId;
+            state.textureId = defaultTextureId;
+            state.clientLocal = false;
+            savePersisted();
+        }
     }
 
-    private void forceModelFromBackend(UUID uuid, String modelId, String textureId) {
-        Player player = proxy.getPlayer(uuid).orElse(null);
-        if (player == null) {
-            pendingForce.put(uuid, new ModelState(modelId, textureId, -1));
-            return;
-        }
-        pendingForce.remove(uuid);
-        forceModel(player, modelId, textureId);
+    /** A FORCE that came before the player was on that server. */
+    private record PendingForce(String server, ModelState model) {
     }
 
-    private void forceModel(Player player, String modelId, String textureId) {
-        if (player == null || modelId == null || modelId.isBlank()) {
-            return;
+    private void applyPendingForce(Player player) {
+        PendingForce pending = pendingForce.remove(player.getUniqueId());
+        if (pending != null) {
+            forceModel(player, pending.server(), pending.model().modelId, pending.model().textureId);
         }
-        String tex = textureId == null ? "" : textureId;
+    }
+
+    /** Only in the player's lane, like everything that changes or sends a forced model. */
+    private void forceModel(Player player, String server, String modelId, String textureId) {
         UUID id = player.getUniqueId();
-        if (!savedBeforeForce.containsKey(id)) {
-            ModelState current = playerModels.get(id);
-            PersistedState persisted = persistedStates.get(id);
-            String snapModel = current != null && current.modelId != null
-                    ? current.modelId
-                    : (persisted != null ? persisted.modelId : defaultModelId);
-            String snapTex = current != null && current.textureId != null
-                    ? current.textureId
-                    : (persisted != null ? persisted.textureId : defaultTextureId);
-            savedBeforeForce.put(id, new ModelState(
-                    snapModel == null ? defaultModelId : snapModel,
-                    snapTex == null ? defaultTextureId : snapTex,
-                    entityId(player)));
+        synchronized (connectionLock) { // the player may be changing the server or leaving right now
+            if (!isOn(id, server)) {
+                return;
+            }
+            if (!savedBeforeForce.containsKey(id)) {
+                ModelState current = playerModels.get(id);
+                PersistedState persisted = persistedStates.get(id);
+                String snapModel = current != null && current.modelId != null
+                        ? current.modelId
+                        : (persisted != null ? persisted.modelId : defaultModelId);
+                String snapTex = current != null && current.textureId != null
+                        ? current.textureId
+                        : (persisted != null ? persisted.textureId : defaultTextureId);
+                savedBeforeForce.put(id, new ModelState(
+                        snapModel == null ? defaultModelId : snapModel,
+                        snapTex == null ? defaultTextureId : snapTex));
+            }
         }
-        applyForcedAppearance(player, modelId, tex);
+        applyForcedAppearance(player, modelId, textureId);
     }
 
     private void applyForcedAppearance(Player player, String modelId, String textureId) {
-        int eid = entityId(player);
-        ModelState previous = playerModels.put(player.getUniqueId(), new ModelState(modelId, textureId, eid));
-        if (eid < 0) {
+        UUID id = player.getUniqueId();
+        Entity entity = entityIds.get(id);
+        ModelState previous;
+        synchronized (connectionLock) {
+            if (!savedBeforeForce.containsKey(id)) {
+                return; // just left the server
+            }
+            previous = playerModels.put(id, new ModelState(modelId, textureId));
+        }
+        if (entity == null) {
             return;
         }
         // announce re-applies a standing forced overlay on every connection; only an actual change of
         // model ends the action the player is playing (for the clients too: a re-apply carries the action on)
         if (previous == null || !modelId.equals(previous.modelId)) {
-            playerActions.remove(player.getUniqueId());
-            broadcastToServer(player, YsmWire.wrap(buildSetModelPacket(eid, modelId, textureId, "")), true);
+            playerActions.remove(id);
+            broadcastAbout(entity, null, YsmWire.wrap(buildSetModelPacket(entity.id, modelId, textureId, "")));
         } else {
-            broadcastToServer(player, YsmWire.wrap(buildSetModelFor(eid, new ModelState(modelId, textureId, eid), player.getUniqueId())), true);
+            broadcastAbout(entity, null, YsmWire.wrap(buildSetModelFor(entity.id, new ModelState(modelId, textureId), id)));
         }
         if (modelIndex != null) {
-            ModelIndex.ServerModelEntry entry = modelIndex.serverModelById().get(modelId);
-            if (entry != null && entry.auth()) {
-                ensureModelVisibleToOthers(player, modelId, textureId, eid);
-            }
+            offerPrivateModel(player);
         }
     }
 
-    private void clearForcedModel(UUID uuid) {
-        pendingForce.remove(uuid);
-        ModelState saved = savedBeforeForce.remove(uuid);
-        Player player = proxy.getPlayer(uuid).orElse(null);
-        if (player == null) {
+    private void clearForcedModel(Player player, String server) {
+        UUID uuid = player.getUniqueId();
+        Entity entity = entityIds.get(uuid);
+        boolean ready = readyClients.contains(uuid);
+        ModelState saved;
+        ModelState forced;
+        synchronized (connectionLock) {
+            if (!isOn(uuid, server)) {
+                return;
+            }
+            pendingForce.remove(uuid);
+            saved = savedBeforeForce.remove(uuid);
+            forced = playerModels.get(uuid);
+            if (saved != null && forced != null && forced.modelId != null) {
+                endedForces.merge(uuid, new EndedForce(Set.of(forced.modelId), currentGeneration(uuid), System.currentTimeMillis() + LATE_NAME_MILLIS), EndedForce::and);
+            }
+            if (saved != null && !ready) {
+                skinOnly.add(uuid);
+                playerModels.remove(uuid);
+                playerActions.remove(uuid);
+            } else if (saved != null && saved.modelId != null) {
+                playerModels.put(uuid, new ModelState(saved.modelId, saved.textureId));
+                playerActions.remove(uuid);
+            }
+        }
+        if (!ready) {
+            // The player's game has no YSM (or has not answered yet; then the announce brings the own model).
+            // The others have to see the skin again, not the default model, and nothing is stored.
+            if (saved != null && entity != null) {
+                broadcastAbout(entity, null, YsmWire.wrap(buildNpcModelClearPacket(entity.id)));
+            }
             return;
         }
         if (saved == null || saved.modelId == null) {
             replayPersistedState(player);
             return;
         }
-        int eid = entityId(player);
-        playerModels.put(uuid, new ModelState(saved.modelId, saved.textureId, eid));
-        playerActions.remove(uuid);
-        if (eid >= 0) {
-            broadcastToServer(player, YsmWire.wrap(buildSetModelPacket(eid, saved.modelId, saved.textureId, "")), true);
+        if (entity != null) {
+            broadcastAbout(entity, null, YsmWire.wrap(buildSetModelPacket(entity.id, saved.modelId, saved.textureId, "")));
+            // every client starts the player's own model anew, without the settings
+            for (Player viewer : entity.server.getPlayersConnected()) {
+                scheduleSettings(viewer, player, SETTINGS_DELAYS_MILLIS);
+            }
+            offerPrivateModel(player);
         }
     }
 
@@ -2494,18 +3376,19 @@ public final class OpenYSMVelocityBridge {
         });
     }
 
-    /** Broadcast a YSM payload to every handshaked player on the same backend server as {@code source}. */
-    private void broadcastToServer(Player source, byte[] payload, boolean includeSelf) {
-        Optional<ServerConnection> conn = source.getCurrentServer();
-        if (conn.isEmpty() || !isManagedBackend(conn.get().getServer())) {
-            return;
+    /** Sends a packet that names this entity to the viewer, if the viewer is on its server. */
+    private void sendAbout(Entity entity, Player viewer, byte[] payload) {
+        if (viewer.getCurrentServer().filter(conn -> serverKey(conn.getServer()).equals(serverKey(entity.server))).isPresent()) {
+            sendYsm(viewer, payload);
         }
-        RegisteredServer server = conn.get().getServer();
-        for (Player target : server.getPlayersConnected()) {
-            if (!includeSelf && target.getUniqueId().equals(source.getUniqueId())) {
-                continue;
+    }
+
+    /** @param except this player does not get it; null: everybody on the entity's server does */
+    private void broadcastAbout(Entity entity, UUID except, byte[] payload) {
+        for (Player target : entity.server.getPlayersConnected()) {
+            if (!target.getUniqueId().equals(except)) {
+                sendAbout(entity, target, payload);
             }
-            sendYsm(target, payload);
         }
     }
 
@@ -2533,12 +3416,10 @@ public final class OpenYSMVelocityBridge {
      *       it themselves.</li>
      * </ul>
      */
-    private List<ModelIndex.ServerModelEntry> allowedModels(Player player) {
+    private List<ModelIndex.ServerModelEntry> allowedModels(Player player, List<ModelIndex.ServerModelEntry> permitted) {
         java.util.LinkedHashMap<String, ModelIndex.ServerModelEntry> out = new java.util.LinkedHashMap<>();
-        for (ModelIndex.ServerModelEntry model : modelIndex.serverModels()) {
-            if (canUseModel(player, model.modelId())) {
-                out.put(model.modelId(), model);
-            }
+        for (ModelIndex.ServerModelEntry model : permitted) {
+            out.put(model.modelId(), model);
         }
         // Add models in active use on the same server so private models are visible to everyone.
         for (String inUse : modelsInUseOnSameServer(player)) {
@@ -2551,6 +3432,11 @@ public final class OpenYSMVelocityBridge {
             }
         }
         return new ArrayList<>(out.values());
+    }
+
+    /** The models that the player may wear. */
+    private List<ModelIndex.ServerModelEntry> permittedModels(Player player) {
+        return modelIndex.serverModels().stream().filter(model -> canUseModel(player, model.modelId())).toList();
     }
 
     /** Model ids currently in use by players on the same backend server as {@code viewer}. */
@@ -2569,33 +3455,49 @@ public final class OpenYSMVelocityBridge {
         return ids;
     }
 
+    /** The names come from a client: they must be of a sensible length (an id the proxy itself lists may be longer) and the model allowed. */
+    /** True as well while the list is empty (it is not read yet, or the folders cannot be read), and for the model that is part of the mod. */
+    private boolean isOnServer(String modelId) {
+        return modelIndex.listed().has(modelId);
+    }
+
+    private boolean mayWear(Player player, String modelId, String textureId) {
+        return mayWear(modelIndex.listed(), player, modelId, textureId);
+    }
+
+    private boolean mayWear(ModelIndex.Listed listed, Player player, String modelId, String textureId) {
+        boolean usableNames = textureId.length() <= ModelSwitchPacer.MAX_NAME_LENGTH
+                && (modelId.length() <= ModelSwitchPacer.MAX_NAME_LENGTH || listed.byId().containsKey(modelId));
+        return usableNames && canUseModel(listed, player, modelId);
+    }
+
     private boolean canUseModel(Player player, String modelId) {
+        return canUseModel(modelIndex.listed(), player, modelId);
+    }
+
+    private boolean canUseModel(ModelIndex.Listed listed, Player player, String modelId) {
         if (player.hasPermission("openysm.*")) {
             return true;
         }
-        ModelIndex.ServerModelEntry model = modelIndex.serverModelById().get(modelId);
+        ModelIndex.ServerModelEntry model = listed.byId().get(modelId);
         if (model == null) {
             return allowLocalModels || player.hasPermission("openysm.localmodel");
         }
         if (!model.auth()) {
             return true;
         }
-        String modelNode = permissionNode(modelId);
-        String folderNode = authFolderPermissionNode(modelId);
-        return player.hasPermission("openysm.auth.*")
-                || player.hasPermission("openysm.auth." + modelNode)
-                || player.hasPermission("openysm.auth.folder." + folderNode)
-                || player.hasPermission("openysm.auth.folder." + folderNode + ".*")
-                || isPlayerAuthFolder(player, modelId);
+        return isPlayerAuthFolder(player, modelId)
+                || authNodes(listed).allow(modelId, player::hasPermission, warning -> logger.warn("[OpenYSM] {}", warning));
     }
 
-    private static String permissionNode(String modelId) {
-        return modelId.toLowerCase().replaceAll("[^a-z0-9_.-]", "_");
-    }
-
-    private static String authFolderPermissionNode(String modelId) {
-        int slash = modelId.indexOf('/');
-        return permissionNode(slash >= 0 ? modelId.substring(0, slash) : modelId);
+    private AuthNodes authNodes(ModelIndex.Listed listed) {
+        AuthNodes nodes = authNodes;
+        if (!nodes.isFor(listed)) {
+            nodes = new AuthNodes(listed, listed.byId().values().stream().filter(ModelIndex.ServerModelEntry::auth)
+                    .map(ModelIndex.ServerModelEntry::modelId).toList(), listed.missingPrivate(), listed.privateComplete(), unclearPermissions);
+            authNodes = nodes;
+        }
+        return nodes;
     }
 
     private static boolean isPlayerAuthFolder(Player player, String modelId) {
@@ -2631,6 +3533,12 @@ public final class OpenYSMVelocityBridge {
         }
         reloadExecutor.execute(() -> {
             try {
+                if (resync) { // not at the start, when they were just read
+                    for (String line : reloadConfig()) {
+                        logger.info("[OpenYSM] {}", line);
+                        tell(requester, line);
+                    }
+                }
                 PingSnapshot baseline = resync && pingWatchSeconds > 0 ? samplePings() : null;
                 loadAliases();
                 ModelIndex.ReloadReport report = modelIndex.reload();
@@ -2663,6 +3571,7 @@ public final class OpenYSMVelocityBridge {
                         tell(requester, message);
                     }
                 }
+                sayWhatDoesNothing(requester);
             } catch (Exception e) {
                 logger.warn("[OpenYSM] Reload failed: {}", e.toString());
                 tell(requester, "OpenYSM 重载失败：" + e);
@@ -2748,52 +3657,70 @@ public final class OpenYSMVelocityBridge {
         }
     }
 
-    /** Client packets that cause relays / state changes; the handshake and the sync protocol are not counted. */
-    private static boolean isGameplayPacket(int packetId) {
-        return switch (packetId) {
-            case BridgeProtocol.C2S_SWITCH_MODEL,
-                 BridgeProtocol.C2S_PLAY_ANIMATION,
-                 BridgeProtocol.C2S_COMPLETE_FEEDBACK,
-                 BridgeProtocol.C2S_EXECUTE_MOLANG,
-                 BridgeProtocol.C2S_ANIMATION_EXPRESSION,
-                 BridgeProtocol.C2S_SWING_ARM,
-                 BridgeProtocol.C2S_JOIN_ANIMATION_FOLLOW,
-                 BridgeProtocol.C2S_PLAY_ANIMATION_BY_NAME,
-                 // 编辑器请求也算「会导致变更的包」：限流同样适用于管理员，防止一个改过的客户端
-                 // 用编辑器通道刷爆代理与后端。
-                 BridgeProtocol.C2S_NPC_EDITOR -> true;
-            default -> false;
-        };
+    private ClientBudget budgetOf(Player player) {
+        return budgets.computeIfAbsent(player.getUniqueId(), id -> new ClientBudget());
     }
 
-    /**
-     * Per-player limit on gameplay packets: 100 per second sustained, bursts of 200. A slider being dragged
-     * sends far fewer; a modified client flooding the proxy is cut off instead of being relayed to everyone
-     * (and persisted).
-     */
-    private boolean allowGameplayPacket(Player player) {
-        UUID id = player.getUniqueId();
-        TokenBucket bucket = packetLimiters.computeIfAbsent(id, k -> new TokenBucket(100.0d, 200.0d));
-        if (bucket.tryAcquire(1.0d)) {
-            return true;
+    /** For what a client caused; not for its settings, see {@link #relaySetting}. */
+    /** @param packet makes the packet from the sender's entity id */
+    private void relay(Player sender, IntFunction<byte[]> packet) {
+        Entity entity = entityIds.get(sender.getUniqueId());
+        if (entity != null) {
+            byte[] payload = YsmWire.wrap(packet.apply(entity.id));
+            relay(sender, entity, payload, budgetOf(sender).allowsRelay(payload.length, receivers(sender)));
         }
+    }
+
+    private void relay(Player sender, Entity entity, byte[] payload, boolean allowed) {
+        if (allowed) {
+            broadcastAbout(entity, null, payload);
+        } else {
+            warnLimited(sender, "is causing more YSM packets to others than a client does; dropping the excess");
+        }
+    }
+
+    /** @param name a newer packet with the same name takes the place of one that still waits */
+    private void relaySetting(Player sender, Entity entity, String name, byte[] payload, boolean includeSelf) {
+        ClientBudget budget = budgetOf(sender);
+        boolean later = budget.setting(name, payload, receivers(sender), includeSelf, relayAbout(entity, sender));
+        if (!entity.isSame(entityIds.get(sender.getUniqueId()))) {
+            budget.forgetWaiting(); // the player changed the server meanwhile, and what waits goes out with the entity of then
+        } else if (later) {
+            relayWaitingSettings(sender);
+        }
+    }
+
+    private void relayWaitingSettings(Player sender) {
+        ClientBudget budget = budgetOf(sender);
+        proxy.getScheduler().buildTask(this, () -> inOrder(sender, true, () -> {
+            Entity entity = entityIds.get(sender.getUniqueId());
+            if (entity != null && budget.sendWaiting(relayAbout(entity, sender))) {
+                relayWaitingSettings(sender);
+            }
+        })).delay(Duration.ofMillis(ClientBudget.LATER_MILLIS)).schedule();
+    }
+
+    private ClientBudget.Relay relayAbout(Entity entity, Player sender) {
+        return (payload, toSelf) -> broadcastAbout(entity, toSelf ? null : sender.getUniqueId(), payload);
+    }
+
+    private static int receivers(Player sender) {
+        return sender.getCurrentServer().map(conn -> conn.getServer().getPlayersConnected().size()).orElse(0);
+    }
+
+    /** At most one such warning per player every 30 seconds. */
+    private void warnLimited(Player player, String what) {
         long now = System.currentTimeMillis();
-        Long last = lastLimitWarning.get(id);
+        Long last = lastLimitWarning.get(player.getUniqueId());
         if (last == null || now - last > 30_000L) {
-            lastLimitWarning.put(id, now);
-            logger.warn("[OpenYSM] {} is sending YSM gameplay packets faster than {}/s; dropping the excess", player.getUsername(), 100);
+            lastLimitWarning.put(player.getUniqueId(), now);
+            logger.warn("[OpenYSM] {} {}", player.getUsername(), what);
         }
-        return false;
     }
 
     // =====================================================================================
     // Helpers
     // =====================================================================================
-
-    private int entityId(Player player) {
-        Integer id = entityIds.get(player.getUniqueId());
-        return id == null ? -1 : id;
-    }
 
     private static UUID readUuid(byte[] data, int[] offset) {
         if (data.length - offset[0] < 16) {
@@ -2826,16 +3753,41 @@ public final class OpenYSMVelocityBridge {
      * transfer threads all touch it.
      */
     private final class SyncSession {
+        private final Player player;
+        /** Null if Velocity's internals changed. */
+        private final io.netty.channel.Channel channel;
+        /** The connection to a server that this sync is for; the one after a switch takes it over. */
+        private volatile long generation;
         private final Random random = new Random();
         private final byte[] clientKey = new byte[56];
         private volatile byte[] key1;
         private volatile byte[] clientNextKey;
         private volatile int step;
+        /** Cache file names of the models in the index this session sent; the only ones it may request. */
+        private volatile Set<String> indexedFiles = Set.of();
         private volatile long lastActivityMillis = System.currentTimeMillis();
-        /** This player's own download budget, so one new client cannot use the whole global one. */
-        private final TokenBucket limiter = new TokenBucket(modelSyncPlayerBytesPerSecond, modelSyncPlayerBytesPerSecond);
+        private volatile ModelTransfers.Download download;
+        /** The sync before this one if its client did not answer. */
+        private final SyncSession unanswered;
+        /** The hello that this sync took the place back from, when its request came after all. */
+        private volatile SyncSession newer;
+        /** The sync that this one was to repeat is complete. Only an answer that is under way already still counts, and nothing waits for it. */
+        private volatile boolean leftOver;
+        private final int attempt;
+        private volatile long extraPatienceMillis;
+        /** Begun on the server before. */
+        private volatile boolean carriedOver;
+        /** See {@link #endLostRequest}. */
+        private volatile boolean filesEnded;
+        /** Only used in the player's {@link PacketLane}. */
+        private int unreadable;
 
-        private SyncSession() {
+        private SyncSession(Player player, long generation, SyncSession unanswered) {
+            this.player = player;
+            this.channel = unanswered != null ? unanswered.channel : nettyChannel(player);
+            this.generation = generation;
+            this.unanswered = unanswered;
+            this.attempt = unanswered == null ? 0 : unanswered.attempt + 1;
             new Random(114514).nextBytes(clientKey);
         }
 
@@ -2843,10 +3795,38 @@ public final class OpenYSMVelocityBridge {
             lastActivityMillis = System.currentTimeMillis();
         }
 
+        /**
+         * The packet in clear, or null if it is not what this sync waits for. The sum in a packet says nothing about the key: with
+         * the wrong one the text is noise, which only its head tells.
+         *
+         * @throws Exception the packet is damaged
+         */
+        private byte[] read(byte[] encrypted) throws Exception {
+            byte[] text = YsmCrypt.decrypt(encrypted, key1 == null ? YsmCrypt.publicKey : key1);
+            int type = text.length < 2 ? 0 : 2 + (text[0] & 0x7F);
+            return key1 != null && text.length > type && (text[0] & 0x80) != 0 && text[1] == 0
+                    && (step == 1 && text[type] == 2 || step == 2 && text[type] == 4) ? text : null;
+        }
+
+        private boolean follows(SyncSession other) {
+            SyncSession before = unanswered;
+            while (before != null && before != other) {
+                before = before.unanswered;
+            }
+            return before != null;
+        }
+
         /** Started, not finished, and seen alive recently. A stuck session must not block later syncs forever. */
         private boolean isInFlight() {
-            int s = step;
-            return s > 0 && s < 4 && System.currentTimeMillis() - lastActivityMillis < SYNC_SESSION_TIMEOUT_MILLIS;
+            if (leftOver && step == 1) {
+                return false;
+            }
+            ModelTransfers.Download running = download;
+            if (running != null) {
+                return !running.ended();
+            }
+            long patience = step == 2 && readyClients.contains(player.getUniqueId()) ? requestAnswerMillis : SYNC_SESSION_TIMEOUT_MILLIS;
+            return step > 0 && System.currentTimeMillis() - lastActivityMillis < patience;
         }
     }
 
@@ -2882,12 +3862,10 @@ public final class OpenYSMVelocityBridge {
     private static final class ModelState {
         private final String modelId;
         private final String textureId;
-        private volatile int entityId;
 
-        private ModelState(String modelId, String textureId, int entityId) {
+        private ModelState(String modelId, String textureId) {
             this.modelId = modelId;
             this.textureId = textureId;
-            this.entityId = entityId;
         }
     }
 
@@ -2904,12 +3882,58 @@ public final class OpenYSMVelocityBridge {
         }
     }
 
-    /** Fingerprint of the index last sent to a player (visible models + folder covers). */
+    /** The index last sent to a player on this connection. */
     private static final class SentIndex {
+        /** Of the models that the player may use and the folder covers. */
         private final long fingerprint;
+        /** The names of the cache files by model id. */
+        private final Map<String, String> files = new java.util.HashMap<>();
+        /** Models that were not in the first index, until a sync with them has ended. */
+        private final Set<String> added = new java.util.HashSet<>();
 
-        private SentIndex(long fingerprint) {
+        private SentIndex(long fingerprint, List<ModelIndex.ServerModelEntry> models, SentIndex before) {
             this.fingerprint = fingerprint;
+            for (ModelIndex.ServerModelEntry model : models) {
+                files.put(model.modelId(), ModelIndex.cacheName(model.hash1(), model.hash2()));
+            }
+            if (before != null) {
+                synchronized (before.added) {
+                    added.addAll(before.added);
+                }
+                files.forEach((id, file) -> {
+                    if (!file.equals(before.files.get(id))) {
+                        added.add(id);
+                    }
+                });
+            }
+        }
+
+        private Set<String> takeNew() {
+            synchronized (added) {
+                Set<String> taken = Set.copyOf(added);
+                added.clear();
+                return taken;
+            }
+        }
+    }
+
+    /**
+     * The models that were forced on the player until CLEAR or a change of the server. The client may still wear any of them.
+     *
+     * @param generation of the arrival on the server where it ended or, after a change, on the next one
+     * @param until      when the client names one before that, it is no choice; MAX_VALUE until {@link #lateNamesRunOut}
+     */
+    private record EndedForce(Set<String> modelIds, long generation, long until) {
+        boolean counts() {
+            return System.currentTimeMillis() < until;
+        }
+
+        EndedForce and(EndedForce next) {
+            Set<String> all = new java.util.HashSet<>(next.modelIds);
+            if (counts()) {
+                all.addAll(modelIds);
+            }
+            return new EndedForce(all, next.generation, Math.max(until, next.until));
         }
     }
 }

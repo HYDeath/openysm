@@ -61,6 +61,9 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<Player, Cust
 
     @Override
     public boolean shouldShowName(Player entity, double distance) {
+        if (PlayerPreviewEntity.isPreviewPlayer(entity)) { // stands at 0 0 0 with a made-up name, which came up in the pages of everybody near that place
+            return false;
+        }
         Minecraft minecraft;
         LocalPlayer localPlayer;
         double dDistanceToSqr = distance;

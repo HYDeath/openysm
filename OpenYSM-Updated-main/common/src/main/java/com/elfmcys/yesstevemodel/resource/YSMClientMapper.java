@@ -49,12 +49,16 @@ import org.gagravarr.vorbis.VorbisFile;
 import org.joml.Vector2f;
 import org.joml.Vector3f;
 import rip.ysm.imagestream.avif.AvifDecoder;
+import rip.ysm.imagestream.jpeg.JpegDecoder;
 import rip.ysm.imagestream.webp.WebpDecoder;
 
 import javax.imageio.ImageIO;
+import javax.imageio.stream.ImageInputStream;
+import javax.imageio.ImageReader;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -64,6 +68,7 @@ public class YSMClientMapper {
 
     public static class TranslucencyScanner {
         private final BufferedImage[] images;
+        private final PixelKinds[] pixels;
         private final boolean[] results;
 //        private int remaining;
 
@@ -76,6 +81,7 @@ public class YSMClientMapper {
 
         public TranslucencyScanner(BufferedImage[] images, int expectedCount) {
             this.images = images;
+            this.pixels = Arrays.stream(images).map(image -> image == null ? null : new PixelKinds(image)).toArray(PixelKinds[]::new);
             this.results = new boolean[Math.max(expectedCount, images.length)];
 //            this.remaining = images.length;
 //
@@ -113,9 +119,8 @@ public class YSMClientMapper {
                 if (images[i] == null) continue;
                 hasValidImage = true;
 
-                BufferedImage img = images[i];
-                int imgW = img.getWidth();
-                int imgH = img.getHeight();
+                int imgW = images[i].getWidth();
+                int imgH = images[i].getHeight();
 
                 int startX = (int) Math.floor(minU * imgW + 0.01f);
                 int endX = (int) Math.floor(maxU * imgW - 0.01f);
@@ -130,35 +135,10 @@ public class YSMClientMapper {
                 startY = Math.max(0, Math.min(startY, imgH - 1));
                 endY = Math.max(0, Math.min(endY, imgH - 1));
 
-                boolean imageHasVisiblePixel = false;
-                boolean imageHasTransparentPixel = false;
-                boolean imageHasColoredTranslucentPixel = false;
-
-                for (int x = startX; x <= endX; x++) {
-                    for (int y = startY; y <= endY; y++) {
-                        int alpha = (img.getRGB(x, y) >>> 24) & 0xFF;
-
-                        if (alpha > 0) {
-                            imageHasVisiblePixel = true;
-
-                            if (alpha < 255) {
-                                imageHasColoredTranslucentPixel = true;
-                            }
-                        }
-
-                        if (alpha < 255) {
-                            imageHasTransparentPixel = true;
-                        }
-
-                        if (imageHasVisiblePixel && imageHasTransparentPixel && imageHasColoredTranslucentPixel) {
-                            break;
-                        }
-                    }
-
-                    if (imageHasVisiblePixel && imageHasTransparentPixel && imageHasColoredTranslucentPixel) {
-                        break;
-                    }
-                }
+                int seen = pixels[i].in(startX, startY, endX, endY);
+                boolean imageHasVisiblePixel = (seen & PixelKinds.VISIBLE) != 0;
+                boolean imageHasTransparentPixel = (seen & PixelKinds.TRANSPARENT) != 0;
+                boolean imageHasColoredTranslucentPixel = (seen & PixelKinds.HALF) != 0;
 
                 if (imageHasVisiblePixel) {
                     faceHasVisiblePixel = true;
@@ -182,16 +162,53 @@ public class YSMClientMapper {
         }
     }
 
-    private static BufferedImage decodeToImage(byte[] data, int imageFormat, int width, int height) {
+    /**
+     * ImageIO.read takes the reader that happens to be first in its list, and that can be the JPEG reader of ImageStream, which
+     * gets nearly every pixel wrong. It is asked only when Java cannot read the JPEG, for instance because this Java has no
+     * library for it: wrong colours are better than no model.
+     */
+    private static BufferedImage readWithJava(byte[] data, int imageFormat) throws Exception {
+        Throwable failed = null;
+        try (ImageInputStream in = ImageIO.createImageInputStream(new ByteArrayInputStream(data))) {
+            Iterator<ImageReader> readers = ImageIO.getImageReaders(in);
+            while (readers.hasNext()) {
+                ImageReader reader = null;
+                try {
+                    reader = readers.next(); // null when it cannot be made
+                    if (reader == null || reader.getClass().getName().startsWith("rip.ysm.")) {
+                        continue;
+                    }
+                    in.seek(0);
+                    reader.setInput(in, false, true);
+                    return reader.read(0, reader.getDefaultReadParam());
+                } catch (IOException | RuntimeException | LinkageError e) {
+                    failed = failed == null ? e : failed;
+                } finally {
+                    if (reader != null) {
+                        reader.dispose();
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException | LinkageError e) {
+            failed = failed == null ? e : failed;
+        }
+        if (imageFormat == 3) {
+            YesSteveModel.LOGGER.warn("[YSM] Java cannot read a JPEG, its colours will be wrong: {}", String.valueOf(failed));
+            return new JpegDecoder().read(data);
+        }
+        if (failed != null) {
+            throw failed instanceof Exception e ? e : new IOException(failed);
+        }
+        return null;
+    }
+
+    static BufferedImage decodePicture(byte[] data, int imageFormat, int width, int height) {
         if (data == null || data.length == 0) {
             return null;
         }
 
-        if (imageFormat == 0) {
+        if (imageFormat != -1) { // -1: raw pixels. For all others the file knows better than the model.
             imageFormat = YSMFolderDeserializer.detectFormat(data);
-            if (imageFormat == 0) {
-                imageFormat = 1;
-            }
         }
 
         // 诊断：记录解码入口参数，帮助定位 Doro 黑模型根因
@@ -199,8 +216,13 @@ public class YSMClientMapper {
             imageFormat, data.length, width, height);
 
         try {
+            if (imageFormat != -1 && !PictureSize.fits(data)) {
+                int[] size = PictureSize.of(data);
+                throw new IOException(size == null ? "neither PNG, JPEG, WebP, AVIF nor BMP, or without a size"
+                        : size[0] + " x " + size[1] + " pixels, at most " + ModelLimits.MAX_PICTURE_SIDE + " a side");
+            }
             if (imageFormat == -1) {
-                if (width > 0 && height > 0 && data.length >= width * height * 4) {
+                if (ModelLimits.pictureFits(width, height) && data.length >= (long) width * height * 4L) {
                     BufferedImage img = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
                     int[] pixels = new int[width * height];
                     for (int i = 0; i < pixels.length; i++) {
@@ -218,14 +240,14 @@ public class YSMClientMapper {
                     case 1:
                     case 2:
                     case 3:
-                        return ImageIO.read(new ByteArrayInputStream(data));
+                        return readWithJava(data, imageFormat);
                     case 4: return new WebpDecoder().read(data);
                     case 5: return new AvifDecoder().read(data);
                 }
             }
-        } catch (Exception e) {
+        } catch (Exception | OutOfMemoryError | StackOverflowError e) {
             // 诊断：解码失败时记录警告，避免静默返回 null 导致黑模型
-            YesSteveModel.LOGGER.warn("[YSM] decodeToImage failed: format={}, length={}", imageFormat, data.length, e);
+            YesSteveModel.LOGGER.warn("[YSM] A picture cannot be read: format={}, length={}: {}", imageFormat, data.length, e.toString());
         }
         return null;
     }
@@ -247,18 +269,30 @@ public class YSMClientMapper {
         if (imageFormat == 2) {
             return data;
         }
-        BufferedImage img = decodeToImage(data, imageFormat, width, height);
+        BufferedImage img = decodePicture(data, imageFormat, width, height);
         return encodeToPng(img, data);
     }
 
+    /** Held while the pictures of a very large model are in memory. */
+    static final Object LARGE_MODEL = new Object();
+
     public static ClientModelInfo buildParsedBundle(RawYsmModel raw, String modelId) {
+        if (ModelLimits.check(raw) <= ModelLimits.PIXELS_READ_ALONE) {
+            return buildChecked(raw, modelId);
+        }
+        synchronized (LARGE_MODEL) {
+            return buildChecked(raw, modelId);
+        }
+    }
+
+    private static ClientModelInfo buildChecked(RawYsmModel raw, String modelId) {
         Map<String, OuterFileTexture> mainTextures = new LinkedHashMap<>();
         int textureCount = Math.max(1, raw.mainEntity.textures.size());
 
         List<BufferedImage> imagesList = new ArrayList<>();
 
         for (RawYsmModel.RawTexture rt : raw.mainEntity.textures.values()) {
-            BufferedImage img = decodeToImage(rt.data, rt.imageFormat, rt.width, rt.height);
+            BufferedImage img = decodePicture(rt.data, rt.imageFormat, rt.width, rt.height);
             imagesList.add(img);
 
             byte[] processedData = (rt.imageFormat == 2) ? rt.data : encodeToPng(img, rt.data);
@@ -801,6 +835,7 @@ public class YSMClientMapper {
         List<ProjectileModelFiles> list = new ArrayList<>();
         for (Map.Entry<String, RawYsmModel.RawSubEntity> entry : raw.projectiles.entrySet()) {
             RawYsmModel.RawSubEntity sub = entry.getValue();
+            if (sub.textures.isEmpty()) continue; // it cannot be drawn: the game draws its own, and the model is not lost with it
             ProjectileModelFiles holder = buildSubEntityHolder(sub, context, 1, mergeMultilineExpr);
             list.add(holder);
         }
@@ -811,6 +846,7 @@ public class YSMClientMapper {
         List<VehicleModelFiles> list = new ArrayList<>();
         for (Map.Entry<String, RawYsmModel.RawSubEntity> entry : raw.vehicles.entrySet()) {
             RawYsmModel.RawSubEntity sub = entry.getValue();
+            if (sub.textures.isEmpty()) continue; // as above
             VehicleModelFiles wrapper = buildSubEntityWrapper(sub, context, 1, mergeMultilineExpr);
             list.add(wrapper);
         }
@@ -824,7 +860,7 @@ public class YSMClientMapper {
         if (!sub.textures.isEmpty()) {
             List<BufferedImage> imgList = new ArrayList<>();
             for(RawYsmModel.RawTexture rt : sub.textures.values()) {
-                BufferedImage img = decodeToImage(rt.data, rt.imageFormat, rt.width, rt.height);
+                BufferedImage img = decodePicture(rt.data, rt.imageFormat, rt.width, rt.height);
                 imgList.add(img);
                 byte[] processedData = (rt.imageFormat == 2) ? rt.data : encodeToPng(img, rt.data);
                 if (texture == null) {
@@ -866,7 +902,7 @@ public class YSMClientMapper {
         if (!sub.textures.isEmpty()) {
             List<BufferedImage> imgList = new ArrayList<>();
             for(RawYsmModel.RawTexture rt : sub.textures.values()) {
-                BufferedImage img = decodeToImage(rt.data, rt.imageFormat, rt.width, rt.height);
+                BufferedImage img = decodePicture(rt.data, rt.imageFormat, rt.width, rt.height);
                 imgList.add(img);
                 byte[] processedData = (rt.imageFormat == 2) ? rt.data : encodeToPng(img, rt.data);
                 if (texture == null) {
@@ -955,6 +991,9 @@ public class YSMClientMapper {
         List<String> path = new ArrayList<>();
         String current = targetBone;
         while (current != null && !current.isEmpty()) {
+            if (path.size() > parentMap.size()) {
+                throw new ModelLimits.RefusedException("bone \"" + targetBone + "\" is above itself");
+            }
             path.add(current);
             current = parentMap.get(current);
         }

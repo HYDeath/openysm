@@ -3,6 +3,7 @@ package rip.ysm.companion;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.ProjectileLaunchEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -70,6 +71,11 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
     private static final java.util.Set<String> SHARED_OPTION_KEYS = java.util.Set.of(
             "typeOptions", "glowingColorOptions", "visibilityOptions", "actionTypes", "actionTriggers", "capabilities");
 
+    /** Another one after every start: all entity ids from before are void then. */
+    private final UUID startId = UUID.randomUUID();
+    /** NPCs that lost their model while nobody was online to carry the message. */
+    private final java.util.Set<Integer> clearsToSend = ConcurrentHashMap.newKeySet();
+
     private boolean folia;
     private NpcBridge npcBridge;
 
@@ -78,6 +84,7 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
 
     @Override
     public void onEnable() {
+        saveDefaultConfig();
         this.folia = detectFolia();
         Bukkit.getMessenger().registerOutgoingPluginChannel(this, CHANNEL);
         Bukkit.getMessenger().registerIncomingPluginChannel(this, CHANNEL, this);
@@ -121,7 +128,7 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
         if (fancyNpcs == null) {
             return;
         }
-        FancyNpcsLanguage.deploy(fancyNpcs.getDataFolder(), true, getLogger());
+        FancyNpcsLanguage.deploy(fancyNpcs.getDataFolder(), new java.io.File(getDataFolder(), "zh_cn.yml.sha256"), true, getLogger());
     }
 
     @Override
@@ -216,6 +223,10 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
             return;
         }
         Player carrier = Bukkit.getOnlinePlayers().stream().findFirst().orElse(null);
+        if (carrier == null) {
+            clearsToSend.add(entityId);
+            return;
+        }
         send(carrier, buildNpcClear(entityId));
     }
 
@@ -388,7 +399,7 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
         return out.toByteArray();
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onProjectileLaunch(ProjectileLaunchEvent event) {
         ProjectileSource shooter = event.getEntity().getShooter();
         if (!(shooter instanceof Player player)) {
@@ -398,7 +409,7 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
         runForPlayer(player, () -> sendProjectile(player, player.getUniqueId(), projectileId));
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onVehicleEnter(VehicleEnterEvent event) {
         if (!(event.getEntered() instanceof Player player)) {
             return;
@@ -502,7 +513,13 @@ public final class OpenYSMCompanion extends JavaPlugin implements Listener, Plug
         writeVarInt(out, M2P_HELLO);
         writeVarInt(out, COMPANION_PROTO_VERSION);
         writeUtf(out, Bukkit.getServer().getName());
+        writeUuid(out, startId); // older proxies do not read on here
         send(carrier, out.toByteArray());
+        for (Integer entityId : clearsToSend) {
+            if (clearsToSend.remove(entityId) && !npcModels.containsKey(entityId)) {
+                send(carrier, buildNpcClear(entityId));
+            }
+        }
     }
 
     private void reportEntityId(Player player) {

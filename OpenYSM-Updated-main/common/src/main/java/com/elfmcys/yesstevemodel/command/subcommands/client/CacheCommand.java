@@ -23,7 +23,7 @@ public class CacheCommand {
             return 0;
         }
 
-        player.sendSystemMessage(YSMMessageFormatter.withPrefix(Component.literal("开始解析并导出客户端缓存模型...")));
+        player.sendSystemMessage(YSMMessageFormatter.withPrefix(Component.translatable("commands.yes_steve_model.cache_dump.start")));
 
         ClientModelManager.exportAllCachedModels(null, exportResult -> {
             if (exportResult.getMessage() != null) {

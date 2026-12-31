@@ -4,7 +4,9 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.logging.Logger;
 
 /**
@@ -14,7 +16,7 @@ import java.util.logging.Logger;
  * 释放 {@code default.yml}，其它 {@code *.yml} 会被读取但不会释放。所以中文文件必须由外部放进去：
  * 本类在启用时把 jar 内的 {@code languages/zh_cn.yml} 写到 {@code plugins/FancyNpcs/languages/}。</p>
  *
- * <p>写文件是「内容有变才写」，避免每次重启都把管理员手工改过的版本冲掉。同时把
+ * <p>只有文件不在、或者还是我们以前放的那一份时才写；管理员改过的保持原样。同时把
  * {@code plugins/FancyNpcs/config.yml} 的 {@code language} 指向 {@code zh_cn}（可用配置关掉这一步）。</p>
  */
 final class FancyNpcsLanguage {
@@ -24,15 +26,19 @@ final class FancyNpcsLanguage {
 
     private static final String RESOURCE = "/languages/" + LANGUAGE_CODE + ".yml";
 
+    /** 还没有记下放过什么的旧版本，放的都是这一份。 */
+    private static final String FIRST_VERSION = "d8255fd3dc8b4d27f07bd5c69fbd9447e7d3285ce55fbe48b1c14017463146b9";
+
     private FancyNpcsLanguage() {
     }
 
     /**
      * @param fancyNpcsDataFolder FancyNpcs 的数据目录（plugins/FancyNpcs）
+     * @param written             这里记着上次放进去的那一份的校验和
      * @param switchConfig       是否把 config.yml 的 language 改成 zh_cn
      * @return true 表示语言文件已就位
      */
-    static boolean deploy(File fancyNpcsDataFolder, boolean switchConfig, Logger logger) {
+    static boolean deploy(File fancyNpcsDataFolder, File written, boolean switchConfig, Logger logger) {
         if (fancyNpcsDataFolder == null) {
             return false;
         }
@@ -48,13 +54,19 @@ final class FancyNpcsLanguage {
                 return false;
             }
             byte[] incoming = in.readAllBytes();
-            if (target.isFile() && java.util.Arrays.equals(Files.readAllBytes(target.toPath()), incoming)) {
-                // 已经是最新的一份，什么都不做。
+            String now = target.isFile() ? sha256(Files.readAllBytes(target.toPath())) : null;
+            String wanted = sha256(incoming);
+            if (now != null && !now.equals(wanted) && !now.equals(FIRST_VERSION) && !now.equals(readWritten(written))) {
+                logger.info("[OpenYSM] " + target.getPath() + " 被改过，保持原样。想换回插件自带的那一份，删掉它再重启。");
             } else {
-                Files.copy(new java.io.ByteArrayInputStream(incoming), target.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING);
-                logger.info("[OpenYSM] 已部署 FancyNpcs 简体中文语言文件: " + target.getPath()
-                        + "（如已改过该文件，本次为覆盖；自定义请另存为其它文件名）");
+                if (!wanted.equals(now)) {
+                    Files.write(target.toPath(), incoming);
+                    logger.info("[OpenYSM] 已部署 FancyNpcs 简体中文语言文件: " + target.getPath());
+                }
+                if (!wanted.equals(readWritten(written))) {
+                    Files.createDirectories(written.toPath().toAbsolutePath().getParent());
+                    Files.writeString(written.toPath(), wanted);
+                }
             }
         } catch (IOException e) {
             logger.warning("[OpenYSM] 写入 FancyNpcs 中文语言文件失败: " + e);
@@ -64,6 +76,22 @@ final class FancyNpcsLanguage {
             switchLanguage(fancyNpcsDataFolder, logger);
         }
         return true;
+    }
+
+    private static String readWritten(File written) {
+        try {
+            return Files.readString(written.toPath()).strip();
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    private static String sha256(byte[] data) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /** 把 config.yml 里的 {@code language} 改成 zh_cn；已经是就不动，保留其余注释与内容。 */

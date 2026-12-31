@@ -1,0 +1,4 @@
+# 把 FancyNpcs 的提示换成简体中文：放一份 plugins/FancyNpcs/languages/zh_cn.yml，并把它的 config.yml 里的 language 改成 zh_cn。
+# 你自己改过的 zh_cn.yml 不会被盖掉。
+# 不想要中文：这里写 false，再把 plugins/FancyNpcs/config.yml 的 language 改回 default，然后重启服务器。只写 false 的话，只是以后不再去改它。
+chinese-language: true

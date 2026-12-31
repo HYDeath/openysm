@@ -23,6 +23,8 @@ public class AnimationControllerContext implements IControllerVariableStorage {
 
     private Int2ObjectOpenHashMap<Object> propertyMap;
 
+    private static final int MAX_CAPTURES = 256;
+
     private int captureCount = 0;
 
     private ReferenceArrayList<ReferenceArrayList<Object>> capturedArgs;
@@ -59,6 +61,9 @@ public class AnimationControllerContext implements IControllerVariableStorage {
     }
 
     public void captureArguments(ExecutionContext<?> context, int controllerAddress, Function.ArgumentCollection arguments, int startIndex) {
+        if (this.captureCount >= MAX_CAPTURES || context.takeSteps(1) == 0) {
+            return;
+        }
         ReferenceArrayList<Object> capturedFrame;
         if (this.capturedArgs == null) {
             this.capturedArgs = new ReferenceArrayList<>();

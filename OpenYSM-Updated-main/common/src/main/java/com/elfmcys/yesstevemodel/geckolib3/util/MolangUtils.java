@@ -7,6 +7,7 @@ import com.elfmcys.yesstevemodel.molang.runtime.ExecutionContext;
 import com.elfmcys.yesstevemodel.molang.runtime.Function;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.level.block.state.BlockState;
@@ -26,6 +27,22 @@ public class MolangUtils {
         SLOT_MAP.put("legs", EquipmentSlot.LEGS);
         SLOT_MAP.put("mainhand", EquipmentSlot.MAINHAND);
         SLOT_MAP.put("offhand", EquipmentSlot.OFFHAND);
+    }
+
+    private static final RuntimeException INVALID_ID = new IllegalArgumentException("Not a valid id", null) {
+        @Override
+        public synchronized Throwable fillInStackTrace() {
+            return this;
+        }
+    };
+
+    /** The id in a script, or the exception that ends the expression around it. A script can do this thousands of times, so that has to be cheap. */
+    public static Identifier parseId(String id) {
+        Identifier parsed = Identifier.tryParse(id);
+        if (parsed == null) {
+            throw INVALID_ID;
+        }
+        return parsed;
     }
 
     public static float normalizeTime(long timestamp) {

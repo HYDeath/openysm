@@ -1,6 +1,7 @@
 package rip.ysm.api.network.fabric;
 
 import io.netty.buffer.Unpooled;
+import io.netty.handler.codec.DecoderException;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
@@ -22,6 +23,9 @@ public record YSMPayload(byte[] data) implements CustomPacketPayload {
                 },
                 buf -> {
                     int len = buf.readVarInt();
+                    if (len < 0 || len > buf.readableBytes()) {
+                        throw new DecoderException("YSM packet claims " + len + " bytes but has " + buf.readableBytes());
+                    }
                     byte[] arr = new byte[len];
                     buf.readBytes(arr);
                     return new YSMPayload(arr);

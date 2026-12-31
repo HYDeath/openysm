@@ -4,6 +4,7 @@ import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.capability.PlayerCapability;
 import com.elfmcys.yesstevemodel.client.entity.PlayerPreviewEntity;
 import com.elfmcys.yesstevemodel.client.gui.PlayerModelScreen;
+import com.elfmcys.yesstevemodel.client.gui.ShowsModels;
 import com.elfmcys.yesstevemodel.client.model.ModelAssembly;
 import com.elfmcys.yesstevemodel.client.renderer.ModelPreviewRenderer;
 import com.elfmcys.yesstevemodel.geckolib3.core.builder.Animation;
@@ -23,9 +24,7 @@ import rip.ysm.compat.mc.McClient;
 import rip.ysm.diag.UiTrace;
 import rip.ysm.gui.components.AnimationRow;
 import rip.ysm.gui.components.TextureGrid;
-import rip.ysm.gui.components.buttons.FooterButton;
 import rip.ysm.gui.components.buttons.IconButton;
-import rip.ysm.gui.components.buttons.TabButton;
 import rip.ysm.gui.components.groups.CategoryGroup;
 import rip.ysm.gui.components.groups.TextureGroup;
 
@@ -34,7 +33,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-public class ModernPlayerTextureScreen extends OptionScreen {
+public class ModernPlayerTextureScreen extends OptionScreen implements ShowsModels {
 
     private static final Identifier ICON_TEXTURE = Identifier.fromNamespaceAndPath(YesSteveModel.MOD_ID, "texture/icon.png");
     private static final List<String> CATEGORY_ORDER = List.of("_textures", "main", "extra", "arm", "fp_arm", "tac", "carryon", "parcool", "swem", "slashblade", "tlm", "immersive_melodies", "irons_spell_books", "arrow");
@@ -53,6 +52,7 @@ public class ModernPlayerTextureScreen extends OptionScreen {
     private float yaw = 165.0f;
     private float pitch = -5.0f;
     private float zoom = 80.0f;
+    private boolean viewPlaced;
     private float offsetX = 0.0f;
     private float offsetY = -60.0f;
     private boolean showGround = true;
@@ -66,6 +66,11 @@ public class ModernPlayerTextureScreen extends OptionScreen {
         this.modelId = modelId;
         this.textureMap = modelAssembly.getAnimationBundle().getTextures();
         this.modelHolder = new PlayerPreviewEntity();
+    }
+
+    @Override
+    public List<String> shownModels() {
+        return ShowsModels.of(this.modelId);
     }
 
     @Override
@@ -144,6 +149,10 @@ public class ModernPlayerTextureScreen extends OptionScreen {
         previewTop = rowAreaTop;
         previewRight = panelRight;
         previewBottom = panelBottom - 60;
+        if (!viewPlaced) {
+            viewPlaced = true;
+            resetView();
+        }
 
         icons.clear();
         int iconY = panelTop;
@@ -194,9 +203,10 @@ public class ModernPlayerTextureScreen extends OptionScreen {
     }
 
     private void resetView() {
+        float fit = Mth.clamp((previewBottom - previewTop) / 170.0f, 0.25f, 1.0f); // below 170 the figure of the full size does not fit in
         offsetX = 0.0f;
-        offsetY = -60.0f;
-        zoom = 80.0f;
+        offsetY = -60.0f * fit;
+        zoom = 80.0f * fit;
         yaw = 165.0f;
         pitch = -5.0f;
     }
@@ -238,60 +248,6 @@ public class ModernPlayerTextureScreen extends OptionScreen {
         int ix = btn.x + (btn.size - 16) / 2;
         int iy = btn.y + (btn.size - 16) / 2;
         g.blit(RenderPipelines.GUI_TEXTURED, ICON_TEXTURE, ix, iy, btn.u, btn.v, 16, 16, 16, 16, 256, 256);
-    }
-
-    @Override
-    protected void collectBlurRegions(List<int[]> out) {
-        out.add(new int[]{panelLeft, panelTop, panelRight - panelLeft, 18});
-        int tabScroll = Math.round(tabScrollDisplay);
-        for (TabButton tb : tabButtons) {
-            if (compactTabs) {
-                int x = tb.getX() - tabScroll;
-                int xRight = x + tb.getWidth();
-                int left = Math.max(x, tabAreaLeft);
-                int right = Math.min(xRight, tabAreaRight);
-                if (right > left) out.add(new int[]{left, tb.getY(), right - left, tb.getHeight()});
-            } else {
-                int y = tb.getY() - tabScroll;
-                int yBot = y + tb.getHeight();
-                int top = Math.max(y, tabAreaTop);
-                int bot = Math.min(yBot, tabAreaBottom);
-                if (bot > top) out.add(new int[]{tb.getX(), top, tb.getWidth(), bot - top});
-            }
-        }
-        if (activeGroup instanceof TextureGroup && !activeRows.isEmpty() && activeRows.get(0) instanceof TextureGrid grid) {
-            grid.collectBlurRegions(out, Math.round(rowScrollDisplay), rowAreaTop, rowAreaBottom);
-        } else {
-            int rowScroll = Math.round(rowScrollDisplay);
-            for (OptionRow<?> row : activeRows) {
-                int y = row.getY() - rowScroll;
-                int yBot = y + row.getHeight();
-                if (yBot <= rowAreaTop || y >= rowAreaBottom) continue;
-                int top = Math.max(y, rowAreaTop);
-                int bot = Math.min(yBot, rowAreaBottom);
-                out.add(new int[]{row.getX(), top, row.getWidth(), bot - top});
-            }
-        }
-        out.add(new int[]{previewLeft, previewTop, previewRight - previewLeft, previewBottom - previewTop});
-        addFooterRect(out, applyBtn);
-        addFooterRect(out, undoBtn);
-        addFooterRect(out, saveBtn);
-        addFooterRect(out, cancelBtn);
-        for (IconButton btn : icons) {
-            out.add(new int[]{btn.x, btn.y, btn.size, btn.size});
-        }
-        if (searchBox != null && searchBox.visible) {
-            out.add(new int[]{searchBox.getX(), searchBox.getY(), searchBox.getWidth(), searchBox.getHeight()});
-        }
-        if (hoveredIcon != null || hoveredRow instanceof AnimationRow) {
-            int descY = panelBottom - 32;
-            out.add(new int[]{panelLeft, descY, panelRight - panelLeft, 28});
-        }
-    }
-
-    private static void addFooterRect(List<int[]> out, FooterButton btn) {
-        if (btn == null || !btn.visible) return;
-        out.add(new int[]{btn.getX(), btn.getY(), btn.getWidth(), btn.getHeight()});
     }
 
     @Override

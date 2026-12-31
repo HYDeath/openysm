@@ -4,6 +4,7 @@ import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.capability.PlayerCapability;
 import com.elfmcys.yesstevemodel.config.GeneralConfig;
 import com.elfmcys.yesstevemodel.network.message.S2CSetModelAndTexturePacket;
+import com.elfmcys.yesstevemodel.util.GoneEntries;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.player.LocalPlayer;
@@ -20,6 +21,8 @@ public final class PlayerCapabilityClientStore {
     private static final ConcurrentMap<UUID, PlayerCapability> STORE = new ConcurrentHashMap<>();
     private static final Set<String> DUPLICATE_UUID_WARNINGS = ConcurrentHashMap.newKeySet();
     private static final Set<String> REPLACEMENT_WARNINGS = ConcurrentHashMap.newKeySet();
+
+    private static final GoneEntries<PlayerCapability> GONE = new GoneEntries<>(20 * 60);
 
     private PlayerCapabilityClientStore() {
     }
@@ -48,6 +51,11 @@ public final class PlayerCapabilityClientStore {
         STORE.put(uuid, fresh);
         S2CSetModelAndTexturePacket.applyCachedState(player, fresh);
         return Optional.of(fresh);
+    }
+
+    /** Players who are gone: whoever comes back is a new object, and gets the model from the last packet about them. */
+    public static void sweep(long tick) {
+        GONE.sweep(STORE, cap -> !cap.isLocalPlayer && cap.entity != Minecraft.getInstance().player && EntityStore.isGone(cap), tick);
     }
 
     public static void clear() {

@@ -3,6 +3,7 @@ package com.elfmcys.yesstevemodel.client.gui;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 
+import java.util.List;
 import java.util.regex.Pattern;
 
 /**
@@ -50,6 +51,21 @@ final class NpcUiKit {
         int ellipsis = font.width("…");
         if (maxWidth <= ellipsis) return font.plainSubstrByWidth(value, maxWidth);
         return font.plainSubstrByWidth(value, maxWidth - ellipsis) + "…";
+    }
+
+    /**
+     * The status line. An answer of the server that is too long for it takes two lines, and as many as it needs while the mouse is on it.
+     * {@code y} is where a single line stands.
+     */
+    static void status(GuiGraphicsExtractor g, Font font, String value, int x, int y, int maxWidth, int color, int mx, int my) {
+        if (maxWidth <= 0 || value == null || value.isEmpty()) return;
+        int ellipsis = font.width("…");
+        List<String> lines = NpcPageLogic.lines(value, 2, maxWidth, ellipsis, font::plainSubstrByWidth);
+        if (lines.size() == 1) { g.text(font, lines.getFirst(), x, y, color, false); return; }
+        if (inside(mx, my, x, y - 5, maxWidth, 20)) lines = NpcPageLogic.lines(value, 12, maxWidth, ellipsis, font::plainSubstrByWidth);
+        int top = y + 5 - 10 * (lines.size() - 1);
+        if (lines.size() > 2) g.fill(x - 3, top - 3, x + maxWidth + 3, y + 15, 0xF0141414);
+        for (int i = 0; i < lines.size(); i++) g.text(font, lines.get(i), x, top + 10 * i, color, false);
     }
 
     /** A titled panel. {@code note} is drawn right-aligned in the title strip (e.g. a count). */

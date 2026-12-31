@@ -31,6 +31,11 @@ public class ServerConfig {
         return builder.build();
     }
 
+    /** The options a dedicated server acts on. */
+    public static void writeFileOfServer() {
+        YsmConfigSpec.writeServerFile(DEFAULT_MODEL_ID, DEFAULT_MODEL_TEXTURE, CAN_SWITCH_MODEL, BANDWIDTH_LIMIT, THREAD_COUNT, LOW_BANDWIDTH_USAGE);
+    }
+
     private static void defineOptions(YsmConfigSpec.Builder builder) {
         builder.comment("The default model ID when a player first enters the game");
         DEFAULT_MODEL_ID = builder.define("DefaultModelId", "default");
@@ -38,8 +43,8 @@ public class ServerConfig {
         DEFAULT_MODEL_TEXTURE = builder.define("DefaultModelTexture", "default");
         builder.comment("Whether or not players are allowed to switch models");
         CAN_SWITCH_MODEL = builder.define("CanSwitchModel", true);
-        builder.comment("Models that are not displayed on the client model selection screen");
-        builder.comment("Example: [\"default\", \"misc_3_default_boy\", \"misc_1_alex\", \"misc_2_steve\", \"wine_fox_1_taisho_maid\", \"wine_fox_7_jk\"]");
+        builder.comment("Models that are not displayed on the model selection screen of this game. Each player sets it for themselves; in the file of a server it does nothing");
+        builder.comment("Example: default, misc/3_default_boy, wine_fox/01_taisho_maid (a name without its folder hides that model in every folder)");
         CLIENT_NOT_DISPLAY_MODELS = builder.define("ClientNotDisplayModels", Lists.newArrayList());
         builder.push("server_scheduler");
         builder.comment("Concurrent level for processing models. Value 0 means AUTO.");

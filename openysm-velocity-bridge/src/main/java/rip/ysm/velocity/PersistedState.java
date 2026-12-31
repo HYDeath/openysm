@@ -5,6 +5,8 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Per-player YSM state that survives a proxy restart: the selected model/texture plus the model
@@ -26,13 +28,32 @@ final class PersistedState {
     volatile String modelId;
     volatile String textureId;
     volatile int modelHashId;
+    /**
+     * The player picked a model that the server did not have, one of their own computer (permission {@code openysm.localmodel}).
+     * Without this mark, a stored model that the server does not have is one that was deleted.
+     */
+    volatile boolean clientLocal;
     final Map<String, Float> molangVars = new ConcurrentHashMap<>();
     private final ArrayList<String> expressions = new ArrayList<>();
 
-    /** Appends an expression, keeping only the newest {@link #MAX_EXPRESSIONS}. Returns false if it was rejected. */
+    /** {@code v.name=number}, which is what a slider sends for every step while it is dragged. */
+    private static final Pattern NUMBER_SETTING = Pattern.compile("\\s*+([a-zA-Z_][\\w.]*+)\\s*+=\\s*+-?[\\d.]++\\s*+;?+\\s*+");
+
+    /**
+     * Appends an expression, keeping only the newest {@link #MAX_EXPRESSIONS}. A number for the same variable as just before takes the
+     * place of that one, so dragging a slider does not push out every other setting. Returns false if it was rejected.
+     */
     synchronized boolean addExpression(String expression) {
         if (!isUsableExpression(expression)) {
             return false;
+        }
+        Matcher setting = NUMBER_SETTING.matcher(expression);
+        if (!expressions.isEmpty() && setting.matches()) {
+            Matcher previous = NUMBER_SETTING.matcher(expressions.get(expressions.size() - 1));
+            if (previous.matches() && previous.group(1).equals(setting.group(1))) {
+                expressions.set(expressions.size() - 1, expression);
+                return true;
+            }
         }
         expressions.add(expression);
         while (expressions.size() > MAX_EXPRESSIONS) {

@@ -29,6 +29,13 @@ public final class ProjectileCapabilityImpl {
         return ProjectileCapabilityClientStore.get(projectile);
     }
 
+    public static Optional<ProjectileCapability> findExisting(Entity entity) {
+        if (FabricLoader.getInstance().getEnvironmentType() != EnvType.CLIENT || !(entity instanceof Projectile projectile) || !entity.level().isClientSide()) {
+            return Optional.empty();
+        }
+        return ProjectileCapabilityClientStore.findExisting(projectile);
+    }
+
     public static void collectActiveModelIds(Set<String> out) {
         if (FabricLoader.getInstance().getEnvironmentType() != EnvType.CLIENT || out == null) {
             return;

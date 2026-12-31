@@ -57,6 +57,8 @@ public class GeneralConfig {
     /** One [YSM] perf line per minute. Turn off after the frame-time split is known. */
     public static YsmConfigSpec.BooleanValue PERF_LOG;
 
+    public static YsmConfigSpec.BooleanValue POSE_CACHE;
+
     /** Flat skinned mesh. A model that fails the first-draw check stays on the old path. */
     public static YsmConfigSpec.BooleanValue FAST_SKIN;
 
@@ -148,6 +150,8 @@ public class GeneralConfig {
         PERF_LOG = builder.define("PerfLog", true);
         builder.comment("Skin meshes through a flat cache. A model that fails the first-draw position check stays on the old path.");
         FAST_SKIN = builder.define("FastSkin", true);
+        builder.comment("Keep a model's bone matrices while its pose does not change instead of rebuilding them every frame, and send them to the graphics card in one copy. Turn off if parts of a model look wrong.");
+        POSE_CACHE = builder.define("PoseCache", true);
         builder.comment("When the server skin has no cape, draw this account's own cape on the local player.");
         LOCAL_ACCOUNT_CAPE_FALLBACK = builder.define("LocalAccountCapeFallback", true);
         ROULETTE_SETTINGS_MODE = builder.defineEnum("RouletteSettingsMode", RouletteSettingsMode.MODERN);

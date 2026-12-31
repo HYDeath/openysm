@@ -17,7 +17,20 @@ import java.util.function.Consumer;
 
 public class EntityJoinCallbackEvent {
 
-    private static final Cache<Integer, List<Consumer<Entity>>> callbackCache = CacheBuilder.newBuilder().expireAfterAccess(30, TimeUnit.SECONDS).build();
+    private static final Cache<Integer, List<Consumer<Entity>>> callbackCache = CacheBuilder.newBuilder().maximumSize(4096).expireAfterAccess(30, TimeUnit.SECONDS).build();
+
+    /** Packets kept for an entity that is not here yet; of more than these the oldest go. */
+    private static final int MAX_CALLBACKS = 256;
+
+    /** Of these, scripts: many of them must not push the model packet out. */
+    private static final int MAX_SCRIPTS = 64;
+
+    private record Script(Consumer<Entity> action) implements Consumer<Entity> {
+        @Override
+        public void accept(Entity entity) {
+            this.action.accept(entity);
+        }
+    }
 
     private EntityJoinCallbackEvent() {
     }
@@ -55,11 +68,29 @@ public class EntityJoinCallbackEvent {
         });
     }
 
+    /** Like {@link #addCallback}, for a molang script. */
+    public static void addScript(int i, Consumer<Entity> consumer) {
+        addCallback(i, new Script(consumer));
+    }
+
+    /**
+     * Entity ids belong to one server: what still waits when the client leaves it must not reach whoever has the same id on the next one.
+     * The quit event is not enough, it does not fire when a proxy moves the player to another server.
+     */
+    public static void forgetWaiting() {
+        callbackCache.invalidateAll();
+    }
+
     private static void addToCallbackList(int i, Consumer<Entity> consumer) {
         List<Consumer<Entity>> arrayList = callbackCache.getIfPresent(i);
         if (arrayList == null) {
             arrayList = new ArrayList<>(3);
             callbackCache.put(i, arrayList);
+        }
+        if (consumer instanceof Script && arrayList.stream().filter(Script.class::isInstance).count() >= MAX_SCRIPTS) {
+            arrayList.remove(arrayList.stream().filter(Script.class::isInstance).findFirst().orElseThrow());
+        } else if (arrayList.size() >= MAX_CALLBACKS) {
+            arrayList.remove(0);
         }
         arrayList.add(consumer);
     }

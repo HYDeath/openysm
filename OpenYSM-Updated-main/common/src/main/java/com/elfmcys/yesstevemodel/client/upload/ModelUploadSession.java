@@ -6,6 +6,8 @@ import com.elfmcys.yesstevemodel.network.message.C2SModelUploadFinishPacket;
 import com.elfmcys.yesstevemodel.network.message.C2SModelUploadStartPacket;
 import com.elfmcys.yesstevemodel.util.DigestUtil;
 
+import net.minecraft.network.chat.Component;
+
 import java.util.Arrays;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -39,22 +41,27 @@ public final class ModelUploadSession {
         return instance;
     }
 
+    /** A text of the upload page in the language of the game. */
+    public static String tr(String key, Object... values) {
+        return Component.translatable("gui.yes_steve_model.upload." + key, values).getString();
+    }
+
     /**
      * @param visibility 0 = public, 1 = private
      * @return an error message, or null when the upload started
      */
     public static synchronized String start(String modelId, byte[] data, int visibility, String game, String character, boolean noAdultContent) {
         if (instance != null && !instance.isTerminal()) {
-            return "已有上传正在进行";
+            return tr("error.running");
         }
         if (data.length == 0) {
-            return "文件为空";
+            return tr("error.empty");
         }
         if (serverLimitsKnown && data.length > lastMaxTotalBytes) {
-            return "文件超过服务器上限（" + formatBytes(lastMaxTotalBytes) + "）";
+            return tr("error.too_large", formatBytes(lastMaxTotalBytes));
         }
         if (!isYsmFile(data)) {
-            return "不是有效的 .ysm 模型文件";
+            return tr("error.not_ysm");
         }
         ModelUploadSession session = new ModelUploadSession(modelId, data);
         instance = session;
@@ -122,7 +129,7 @@ public final class ModelUploadSession {
         s.chunkSize = Math.max(1, chunkSize);
         s.chunksPerTick = Math.max(1, chunksPerTick);
         s.state = State.UPLOADING;
-        s.message = "上传中…";
+        s.message = tr("uploading");
         notifyListeners();
     }
 
@@ -133,7 +140,7 @@ public final class ModelUploadSession {
         }
         if (status == 0) {
             s.state = State.COMPLETED;
-            s.message = message.isEmpty() ? "已提交，等待管理员审核" : message;
+            s.message = message.isEmpty() ? tr("submitted") : message;
         } else {
             // "服务器拒绝了该模型: 服务器已有相同的模型…" and "服务器无法解析该模型: 无法解析该模型" said the same thing twice.
             String generic = getResponseErrorText(status);
@@ -150,6 +157,17 @@ public final class ModelUploadSession {
         }
         s.ackedBytes = Math.max(s.ackedBytes, Math.min(received, s.data.length));
         notifyListeners();
+    }
+
+    /** No server keeps what has come of an upload for a player who has left it. True when one was ended by that. */
+    public static synchronized boolean leaveServer() {
+        ModelUploadSession s = instance;
+        if (s == null || s.isTerminal()) {
+            return false;
+        }
+        s.fail(tr("error.left"));
+        notifyListeners();
+        return true;
     }
 
     public static void tickCurrent() {
@@ -188,28 +206,28 @@ public final class ModelUploadSession {
 
     private static String getRequestErrorText(byte status) {
         return switch (status) {
-            case 1 -> "模型名已存在";
-            case 2 -> "文件超过服务器上限";
-            case 3 -> "没有上传权限";
-            case 4 -> "服务器繁忙，请稍后再试";
-            case 5 -> "模型名或校验值无效";
-            case 6 -> "服务器未开启上传";
-            case 7 -> "客户端版本过旧";
-            case 8 -> "已达上传数量上限";
-            case 9 -> "表单未填写完整";
-            default -> "错误：" + status;
+            case 1 -> tr("refused.1");
+            case 2 -> tr("refused.2");
+            case 3 -> tr("refused.3");
+            case 4 -> tr("refused.4");
+            case 5 -> tr("refused.5");
+            case 6 -> tr("refused.6");
+            case 7 -> tr("refused.7");
+            case 8 -> tr("refused.8");
+            case 9 -> tr("refused.9");
+            default -> tr("error.unknown", status);
         };
     }
 
     private static String getResponseErrorText(byte status) {
         return switch (status) {
-            case 1 -> "校验失败，文件在传输中损坏";
-            case 2 -> "服务器无法解析该模型";
-            case 3 -> "服务器保存失败";
-            case 4 -> "上传超时";
-            case 5 -> "上传不完整";
-            case 6 -> "服务器拒绝了该模型";
-            default -> "错误：" + status;
+            case 1 -> tr("failed.1");
+            case 2 -> tr("failed.2");
+            case 3 -> tr("failed.3");
+            case 4 -> tr("failed.4");
+            case 5 -> tr("failed.5");
+            case 6 -> tr("failed.6");
+            default -> tr("error.unknown", status);
         };
     }
 
@@ -227,7 +245,7 @@ public final class ModelUploadSession {
         }
         if (nextOffset >= data.length && ackedBytes >= data.length) {
             state = State.FINISHING;
-            message = "服务器校验中…";
+            message = tr("checking");
             NetworkHandler.sendToServer(new C2SModelUploadFinishPacket(uploadId));
         }
         notifyListeners();

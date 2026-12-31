@@ -4,6 +4,10 @@ architectury {
 
 sourceSets.main.resources { srcDir 'src/generated/resources' }
 
+// The mods that this one only compiles against are needed to compile and run its tests.
+configurations.testCompileOnly.extendsFrom configurations.compileOnly
+configurations.testRuntimeOnly.extendsFrom configurations.compileOnly
+
 dependencies {
     // We depend on Fabric Loader here to use the Fabric @Environment annotations,
     // which get remapped to the correct annotations on each platform.
@@ -29,14 +33,20 @@ dependencies {
     compileOnly "com.github.TartaricAlkaline:ImageStream:-SNAPSHOT"
 
     testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4'
 }
 
 repositories {
     mavenCentral()
+    mavenLocal { content { includeGroup 'org.junit.platform' } }
 }
 
 tasks.named('test') {
     useJUnitPlatform()
+    maxHeapSize = '1536m'
+    workingDir = temporaryDir // the game writes its log to where it is started
+    // Offline, the native libraries of the game may not be there for each version; no unit test needs them.
+    classpath = sourceSets.test.output + sourceSets.main.output + configurations.testRuntimeClasspath.incoming.artifactView { lenient(true) }.files
 }
 
 tasks.register('compileNative') {

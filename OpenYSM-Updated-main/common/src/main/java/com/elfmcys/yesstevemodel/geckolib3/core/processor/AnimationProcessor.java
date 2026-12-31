@@ -17,6 +17,7 @@ import com.elfmcys.yesstevemodel.geckolib3.core.controller.BoneTransformProvider
 import com.elfmcys.yesstevemodel.geckolib3.core.molang.context.AnimationContext;
 import com.elfmcys.yesstevemodel.geckolib3.core.util.TransitionVector3f;
 import com.elfmcys.yesstevemodel.molang.runtime.ExpressionEvaluator;
+import com.elfmcys.yesstevemodel.molang.runtime.RemoteAllowance;
 import com.elfmcys.yesstevemodel.molang.runtime.Struct;
 import it.unimi.dsi.fastutil.ints.Int2ReferenceMaps;
 import it.unimi.dsi.fastutil.ints.Int2ReferenceOpenHashMap;
@@ -31,6 +32,7 @@ import org.jetbrains.annotations.Nullable;
 import org.joml.Vector3f;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -57,6 +59,14 @@ public class AnimationProcessor<TEntity extends Entity> {
     private final RandomSource random = new XoroshiroRandomSource(RandomSupport.generateUniqueSeed());
 
     private final ConcurrentLinkedQueue<PendingExpression> pendingExpressions = new ConcurrentLinkedQueue<>();
+
+    /** Scripts from packets that may wait for an entity that is not drawn; the server replays at most 128 for a player who joins. */
+    private static final int MAX_PENDING_REMOTE = 128;
+
+    /** A script can queue others (ysm.sync in a preview); more than this many wait for the next animation step. */
+    private static final int MAX_ADDED_WHILE_RUNNING = 64;
+
+    private final RemoteAllowance remoteAllowance = new RemoteAllowance();
 
     private float lastAudioTickTime = 0.0f;
 
@@ -262,8 +272,9 @@ public class AnimationProcessor<TEntity extends Entity> {
     }
 
     private void preProcess(ExpressionEvaluator<AnimationContext<?>> evaluator) {
+        int limit = this.pendingExpressions.size() + MAX_ADDED_WHILE_RUNNING;
         Iterator<PendingExpression> it = this.pendingExpressions.iterator();
-        while (it.hasNext()) {
+        while (it.hasNext() && limit-- > 0) {
             PendingExpression next = it.next();
             if (next.executeBeforeAnimation) {
                 postProcess(next, evaluator);
@@ -273,8 +284,9 @@ public class AnimationProcessor<TEntity extends Entity> {
     }
 
     private void postProcess(ExpressionEvaluator<AnimationContext<?>> evaluator) {
+        int limit = this.pendingExpressions.size() + MAX_ADDED_WHILE_RUNNING;
         Iterator<PendingExpression> it = this.pendingExpressions.iterator();
-        while (it.hasNext()) {
+        while (it.hasNext() && limit-- > 0) {
             PendingExpression next = it.next();
             if (!next.executeBeforeAnimation) {
                 postProcess(next, evaluator);
@@ -289,7 +301,12 @@ public class AnimationProcessor<TEntity extends Entity> {
             Object ret;
             try {
                 evaluator.entity().setIsClientSide(value.isClientPlayer);
-                ret = value.IValue.evalSafe(evaluator);
+                evaluator.setRemoteAllowance(value.remote ? this.remoteAllowance : null);
+                try {
+                    ret = value.IValue.evalSafe(evaluator);
+                } finally {
+                    evaluator.setRemoteAllowance(null);
+                }
             } catch (Throwable th) {
                 ret = result = "Error: " + th.getMessage();
                 evaluator.entity().setIsClientSide(false);
@@ -308,7 +325,37 @@ public class AnimationProcessor<TEntity extends Entity> {
     }
 
     public void execute(IValue value, boolean isClientPlayer, boolean executeBeforeAnimation, @Nullable Consumer<String> resultConsumer) {
-        this.pendingExpressions.add(new PendingExpression(value, isClientPlayer, executeBeforeAnimation, resultConsumer));
+        this.pendingExpressions.add(new PendingExpression(value, isClientPlayer, executeBeforeAnimation, resultConsumer, false));
+    }
+
+    /** For scripts that came in a packet: they share {@link RemoteAllowance}, and when too many wait, the oldest are dropped. */
+    public void executeRemote(IValue value) {
+        PendingExpression oldest = null;
+        int waiting = 0;
+        for (PendingExpression pending : this.pendingExpressions) {
+            if (pending.remote) {
+                waiting++;
+                if (oldest == null) {
+                    oldest = pending;
+                }
+            }
+        }
+        if (waiting >= MAX_PENDING_REMOTE) {
+            this.pendingExpressions.remove(oldest);
+        }
+        this.pendingExpressions.add(new PendingExpression(value, true, false, null, true));
+    }
+
+    /** The scripts from packets that still wait, oldest first; they do not wait here any more. */
+    public List<IValue> takeWaitingRemote() {
+        List<IValue> waiting = new ArrayList<>();
+        this.pendingExpressions.removeIf(pending -> pending.remote && waiting.add(pending.IValue));
+        return waiting;
+    }
+
+    /** Both figures must wear the same model, and neither may be moved by a worker right now. */
+    public void copyVariables(AnimationProcessor<?> other, int[] names) {
+        this.animationStorage.copyFrom(other.animationStorage, names);
     }
 
     public IForeignVariableStorage getPublicVariableStorage() {
@@ -319,6 +366,6 @@ public class AnimationProcessor<TEntity extends Entity> {
         this.animationStorage.forEachPropertyName(consumer);
     }
 
-    private record PendingExpression(IValue IValue, boolean isClientPlayer, boolean executeBeforeAnimation, Consumer<String> callback) {
+    private record PendingExpression(IValue IValue, boolean isClientPlayer, boolean executeBeforeAnimation, Consumer<String> callback, boolean remote) {
     }
 }

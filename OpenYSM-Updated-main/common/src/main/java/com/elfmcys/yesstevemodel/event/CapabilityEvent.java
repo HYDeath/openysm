@@ -111,6 +111,9 @@ public final class CapabilityEvent {
                 }
                 if (cap.isDirty()) {
                     cap.getAnimSync().updateAndSync(serverPlayer, false, bool);
+                    if (!cap.takeModelSend(server.getTickCount())) {
+                        return;
+                    }
                     cap.createSyncMessage(serverPlayer, true).ifPresent(message -> {
                         cap.clearDirty();
                         NetworkHandler.sendToTrackingEntityAndSelf(message, serverPlayer);
@@ -123,6 +126,21 @@ public final class CapabilityEvent {
                 }
             });
         }
+    }
+
+    /**
+     * Tells one client which model another player wears. Changes go to everybody who sees the player at that moment; this is for those
+     * who come later: when the player comes into their view, and when their mod has answered.
+     */
+    public static void sendModelTo(ServerPlayer player, ServerPlayer viewer) {
+        if (player == viewer || !YesSteveModel.isAvailable() || !NetworkHandler.isPlayerConnected(viewer)) {
+            return;
+        }
+        getModelInfoCap(player).ifPresent(cap -> {
+            if (NetworkHandler.isPlayerConnected(player) || cap.isMandatory()) {
+                cap.createSyncMessage(player, false).ifPresent(message -> NetworkHandler.sendToClientPlayer(message, viewer));
+            }
+        });
     }
 
     public static void syncProjectileModel(Projectile projectile, ServerPlayer serverPlayer) {

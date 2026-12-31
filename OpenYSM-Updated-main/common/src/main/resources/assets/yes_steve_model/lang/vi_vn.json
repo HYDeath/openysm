@@ -301,7 +301,7 @@
   "message.yes_steve_model.model.reload.in_progress": "§6§l【§aYSM§6§l】§eCó một tác vụ tải lại khác đang được tiến hành.",
   "message.yes_steve_model.model.sync.complete": "§6§l【§aYSM§6§l】§eĐã đồng bộ hoá thành công model tới người chơi, thời gian đã dùng: %.2fms",
   "message.yes_steve_model.model.set.success": "§6§l[§aYSM§6§l] §rĐặt model '%s' cho người chơi '%s'",
-  "message.yes_steve_model.model.set.need_auth": "§6§l[§aYSM§6§l] §rKhông thể đặt model của người chơi '%s' thành '%s', thiếu quyền",
+  "message.yes_steve_model.model.set.need_auth": "§6§l[§aYSM§6§l] §rKhông thể đặt model của người chơi '%2$s' thành '%1$s', thiếu quyền",
   "message.yes_steve_model.model.need_auth": "§6§l[Warning§6§l] §rModel hiện tại thiếu quyền, vui lòng liên hệ với quản trị viên để có được quyền!",
   "message.yes_steve_model.model.animation_roulette.play": "§6§l[§aYSM§6§l] §rPhát hoạt ảnh '%s'",
   "message.yes_steve_model.model.debug_animation.true": "§6§l[§aYSM§6§l] §rBật chế độ gỡ lỗi hoạt ảnh",

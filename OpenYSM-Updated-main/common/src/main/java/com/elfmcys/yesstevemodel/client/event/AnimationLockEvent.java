@@ -3,6 +3,7 @@ package com.elfmcys.yesstevemodel.client.event;
 import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.capability.PlayerCapability;
 import com.elfmcys.yesstevemodel.client.gui.AnimationRouletteScreen;
+import com.elfmcys.yesstevemodel.client.input.AltKey;
 import com.elfmcys.yesstevemodel.client.input.AnimationRouletteKey;
 import com.elfmcys.yesstevemodel.config.GeneralConfig;
 import com.elfmcys.yesstevemodel.network.NetworkHandler;
@@ -40,9 +41,10 @@ public class AnimationLockEvent {
             YesSteveModel.LOGGER.info("[YSM] Roulette lock restored from config: on");
         }
         ClientRawInputEvent.KEY_PRESSED.register((client, action, event) -> {
-            if (YesSteveModel.isAvailable() && action == 1 && AnimationRouletteKey.KEY_LOCK.matches(event)) {
+            if (YesSteveModel.isAvailable() && AltKey.isAsked(action, event, AnimationRouletteKey.KEY_LOCK)) {
                 if (canToggleWithKey()) {
                     setLocked(!animationLocked, "key");
+                    AltKey.keepFromOthers(event, AnimationRouletteKey.KEY_LOCK, client.options.keyMappings);
                 } else if (DEBUG) {
                     YesSteveModel.LOGGER.info("[YSM] Roulette lock key ignored: not in game or another screen is open");
                 }

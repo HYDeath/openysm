@@ -8,14 +8,17 @@ import com.elfmcys.yesstevemodel.access.ServerCommonPacketListenerImplAccessor;
 import com.elfmcys.yesstevemodel.config.ServerConfig;
 import com.elfmcys.yesstevemodel.mixin.ConnectionAccessor;
 import com.elfmcys.yesstevemodel.model.format.*;
+import com.elfmcys.yesstevemodel.network.ContentSums;
 import com.elfmcys.yesstevemodel.network.NetworkHandler;
 import com.elfmcys.yesstevemodel.network.message.S2CModelSyncPayload;
 import com.elfmcys.yesstevemodel.network.message.S2CSyncAuthModelsPacket;
+import com.elfmcys.yesstevemodel.resource.ModelLimits;
 import com.elfmcys.yesstevemodel.resource.YSMBinaryDeserializer;
 import com.elfmcys.yesstevemodel.resource.YSMBinarySerializer;
 import com.elfmcys.yesstevemodel.resource.YSMClientMapper;
 import com.elfmcys.yesstevemodel.resource.YSMFolderDeserializer;
 import com.elfmcys.yesstevemodel.resource.pojo.RawYsmModel;
+import com.elfmcys.yesstevemodel.util.DigestUtil;
 import com.elfmcys.yesstevemodel.util.YSMNativeHelper;
 import com.elfmcys.yesstevemodel.util.YSMThreadPool;
 import com.google.common.collect.Maps;
@@ -383,7 +386,9 @@ public final class ServerModelManager {
         byte[] key1;
         byte[] clientNextKey;
         int step = 0;
-        List<ServerModelData> allowedModels = new ArrayList<>();
+        volatile List<ServerModelData> allowedModels = List.of();
+        /** The transfer that counts; an older one stops when it sees another here. */
+        volatile Object transfer;
 
         // TODO: 未来可基于UUID持久化，这里目前每次加入生成固定clientKey
         PlayerSyncState() {new Random(114514).nextBytes(clientKey);}
@@ -402,10 +407,16 @@ public final class ServerModelManager {
         PlayerSyncState state = syncStates.get(uuid);
         if (state == null) return;
 
+        synchronized (state) {
+            answer(uuid, state, data);
+        }
+    }
+
+    /** One step of the handshake. With the lock of the state: a new round must not change the key in the middle of it. */
+    private static void answer(UUID uuid, PlayerSyncState state, ByteBuffer data) {
         try {
             byte[] packetBytes = new byte[data.remaining()];
             data.get(packetBytes);
-            System.out.println("Server Handle packet, step=" + state.step + ", length=" + packetBytes.length);
 
             if (state.step == 1) {
                 // 等待Pong
@@ -433,12 +444,14 @@ public final class ServerModelManager {
                     if (buf.getRawBuf().readByte() != 0x04) return;
 
                     int numRequests = buf.readVarInt();
-                    List<long[]> requestedHashes = new ArrayList<>();
+                    Set<UUID> requested = new LinkedHashSet<>();
                     for (int i = 0; i < numRequests; i++) {
-                        requestedHashes.add(new long[]{buf.readVarLong(), buf.readVarLong()});
+                        requested.add(new UUID(buf.readVarLong(), buf.readVarLong()));
                     }
+                    // Each model once, and only what this player was offered.
+                    requested.retainAll(offeredHashes(state));
                     state.step = 3;
-                    sendPacket05(uuid, state, requestedHashes);
+                    sendPacket05(uuid, state, requested.stream().map(hash -> new long[]{hash.getMostSignificantBits(), hash.getLeastSignificantBits()}).toList());
                 }
             }
         } catch (Exception e) {
@@ -451,7 +464,9 @@ public final class ServerModelManager {
             Map<String, ServerModelData> loadedModels = new LinkedHashMap<>();
             Set<String> authIds = new HashSet<>();
             Set<String> validCacheFiles = new HashSet<>();
+            toldMissing.clear();
 
+            loadContentSums();
             packs.clear();
             scanDirectoryPacks(BUILT);
             scanDirectoryPacks(CUSTOM);
@@ -467,6 +482,7 @@ public final class ServerModelManager {
                     }
                 });
             } catch (Exception ignored) {}
+            saveContentSums(validCacheFiles);
 
             ModelLoadResult result = new ModelLoadResult(true, null, loadedModels, authIds.toArray(new String[0]));
             AUTH_MODELS = authIds;
@@ -479,7 +495,7 @@ public final class ServerModelManager {
         }
     }
 
-    private static void scanDirectoryModels(Path baseDir, Path cacheDir, Map<String, ServerModelData> loaded, Set<String> authIds, Set<String> validCaches, boolean isAuth) {
+    static void scanDirectoryModels(Path baseDir, Path cacheDir, Map<String, ServerModelData> loaded, Set<String> authIds, Set<String> validCaches, boolean isAuth) {
         if (baseDir == null || !Files.isDirectory(baseDir)) return;
 
         try {
@@ -495,15 +511,17 @@ public final class ServerModelManager {
                             String modelId = baseDir.relativize(dir).toString().replace('\\', '/');
 
                             RawYsmModel rawModel = null;
+                            List<String> notRead = List.of();
                             try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(dir)) {
                                 rawModel = deserializer.deserialize();
+                                notRead = deserializer.notRead();
                             } catch (Exception e) {
                                 YesSteveModel.LOGGER.error("Failed to load model at: " + dir, e);
                             }
 
                             if (rawModel != null) {
                                 try {
-                                    ServerModelData data = processAndCacheModel(modelId, rawModel, cacheDir, isAuth, validCaches);
+                                    ServerModelData data = processAndCacheModel(modelId, rawModel, notRead, cacheDir, isAuth, validCaches);
                                     rawModel = null;
                                     if (data != null) {
                                         loaded.put(modelId, data);
@@ -534,10 +552,12 @@ public final class ServerModelManager {
                         if (ysmCryptoVersion == -1) throw new IllegalStateException("Unknown YSM crypto version for file: " + file);
 
                         RawYsmModel rawModel;
+                        List<String> notRead = List.of();
                         if (ysmCryptoVersion == 1 || ysmCryptoVersion == 2) { // 旧版加密模型
                             Map<String, byte[]> input = YesModelUtils.input(raw);
                             try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(input)) {
                                 rawModel = deserializer.deserialize();
+                                notRead = deserializer.notRead();
                             }
                         } else {
                             byte[] decrypted = YsmCrypt.decryptYsmFile(raw);
@@ -547,7 +567,7 @@ public final class ServerModelManager {
                             }
                         }
 
-                        ServerModelData data = processAndCacheModel(modelId, rawModel, cacheDir, isAuth, validCaches);
+                        ServerModelData data = processAndCacheModel(modelId, rawModel, notRead, cacheDir, isAuth, validCaches);
                         if (data != null) {
                             loaded.put(modelId, data);
                             if (isAuth) authIds.add(modelId);
@@ -621,7 +641,19 @@ public final class ServerModelManager {
         return new int[]{width, height};
     }
 
-    private static ServerModelData processAndCacheModel(String modelId, RawYsmModel model, Path serverCacheDir, boolean isAuth, Set<String> validCacheFiles) {
+    /** Models that are left out, with the reason: told once, and once more only for another reason or after the model was good in between. */
+    private static final Map<String, String> toldLeftOut = new ConcurrentHashMap<>();
+
+    private static void tellLeftOut(String modelId, String reason, List<String> notRead) {
+        String files = String.join("; ", notRead.subList(0, Math.min(3, notRead.size()))) + (notRead.size() > 3 ? "; and " + (notRead.size() - 3) + " more files" : "");
+        String why = files.isEmpty() ? reason : reason + "; " + files;
+        if (!why.equals(toldLeftOut.put(modelId, why))) {
+            YesSteveModel.LOGGER.warn("[YSM] Left out the model {}: {}", modelId, why);
+        }
+    }
+
+    /** notRead: what the folder of the model could not give, see {@link YSMFolderDeserializer#notRead()}. */
+    private static ServerModelData processAndCacheModel(String modelId, RawYsmModel model, List<String> notRead, Path serverCacheDir, boolean isAuth, Set<String> validCacheFiles) {
         String sha256 = model.properties.sha256;
         if (sha256 == null || sha256.isEmpty()) return null;
 
@@ -641,6 +673,8 @@ public final class ServerModelManager {
             }
             if (needsUpdate) {
                 byte[] encryptedCache;
+                ModelLimits.checkBeforeWriting(model);
+                contentSums.remove(cacheFileName);
                 try (YSMByteBuf serialized = YSMBinarySerializer.serialize(model, 32, true)) {
                     io.netty.buffer.ByteBuf raw = serialized.getRawBuf();
                     if (raw.hasArray()) {
@@ -654,16 +688,74 @@ public final class ServerModelManager {
                 Files.write(cacheFile, encryptedCache);
             }
             validCacheFiles.add(cacheFileName);
+            rememberContentSum(cacheFile);
 
             boolean isCustomSkinModel = "misc/2_steve".equals(modelId) || "misc/1_alex".equals(modelId); // 对没错就是写死的
 
-            return mapToDataClass(modelId, model, isAuth, isCustomSkinModel);
+            ServerModelData data = mapToDataClass(modelId, model, isAuth, isCustomSkinModel);
+            toldLeftOut.remove(modelId);
+            return data;
+        } catch (ModelLimits.RefusedException e) {
+            tellLeftOut(modelId, e.getMessage(), notRead);
+            return null;
         } catch (Exception e) {
             YesSteveModel.LOGGER.error("Failed to process and cache model: " + modelId, e);
             return null;
         }
     }
 
+
+    /** SHA-256 of what is packed in a cache file, by its name: size;time;sum. Kept on the disk, as it means unpacking each model once. */
+    private static final Map<String, String> contentSums = new ConcurrentHashMap<>();
+    private static final Path CONTENT_SUMS_FILE = CACHE.resolve("server_sums.properties");
+
+    private static void rememberContentSum(Path cacheFile) {
+        String name = cacheFile.getFileName().toString();
+        try {
+            BasicFileAttributes attributes = Files.readAttributes(cacheFile, BasicFileAttributes.class);
+            String stamp = attributes.size() + ";" + attributes.lastModifiedTime().toMillis() + ";";
+            String known = contentSums.get(name);
+            if (known == null || !known.startsWith(stamp)) {
+                contentSums.put(name, stamp + DigestUtil.sha256Hex(YsmCrypt.read(Files.readAllBytes(cacheFile), serverKey)));
+            }
+        } catch (Exception e) {
+            contentSums.remove(name);
+            YesSteveModel.LOGGER.warn("[YSM] The content of the cache file {} is not known: {}", name, e.toString());
+        }
+    }
+
+    private static byte @Nullable [] contentSum(long[] hashes) {
+        String known = contentSums.get(String.format("%016x%016x", hashes[0], hashes[1]));
+        return known == null ? null : HexFormat.of().parseHex(known, known.lastIndexOf(';') + 1, known.length());
+    }
+
+    private static void loadContentSums() {
+        contentSums.clear();
+        if (Files.isRegularFile(CONTENT_SUMS_FILE)) {
+            Properties properties = new Properties();
+            try (var reader = Files.newBufferedReader(CONTENT_SUMS_FILE)) {
+                properties.load(reader);
+                properties.forEach((name, value) -> {
+                    if (value.toString().matches("\\d+;\\d+;[0-9a-f]{64}")) {
+                        contentSums.put(name.toString(), value.toString());
+                    }
+                });
+            } catch (Exception e) {
+                YesSteveModel.LOGGER.warn("[YSM] {} cannot be read: {}", CONTENT_SUMS_FILE, e.toString());
+            }
+        }
+    }
+
+    private static void saveContentSums(Set<String> validCacheFiles) {
+        contentSums.keySet().retainAll(validCacheFiles);
+        Properties properties = new Properties();
+        properties.putAll(contentSums);
+        try (var writer = Files.newBufferedWriter(CONTENT_SUMS_FILE)) {
+            properties.store(writer, null);
+        } catch (Exception e) {
+            YesSteveModel.LOGGER.warn("[YSM] {} cannot be written: {}", CONTENT_SUMS_FILE, e.toString());
+        }
+    }
 
     private static ServerModelData mapToDataClass(String modelId, RawYsmModel raw, boolean isAuth, boolean isCustomSkinModel) {
         ServerModelInfo serverModelInfo = YSMClientMapper.buildModelInfo(raw);
@@ -690,11 +782,12 @@ public final class ServerModelManager {
 
                 for (UUID uuid : uuids) {
                     PlayerSyncState state = syncStates.computeIfAbsent(uuid, k -> new PlayerSyncState());
-                    state.allowedModels.clear();
-                    state.allowedModels.addAll(CACHE_NAME_INFO.values());
-                    state.step = 1;
+                    synchronized (state) { // of two rounds begun at once, the last hello that is sent has the key that counts
+                        state.transfer = null; // what is still being sent belongs to the last round and its key
+                        state.allowedModels = List.copyOf(CACHE_NAME_INFO.values());
+                        state.step = 1;
 
-                    // HandshakePing
+                        // HandshakePing
 //                    byte[] garbage = new byte[16 + SECURE_RANDOM_S.nextInt(48)];
 //                    SECURE_RANDOM_S.nextBytes(garbage);
 //                    byte[] payload = new byte[2 + garbage.length + 1];
@@ -707,17 +800,18 @@ public final class ServerModelManager {
 //                    state.key1 = result.nextKey();
 //
 //                    sendModelData(uuid, ByteBuffer.wrap(result.data()), new PendingTransfer());
-                    int garbageLen = 16 + theRandom.nextInt(48);
-                    byte[] garbage = new byte[garbageLen];
-                    theRandom.nextBytes(garbage);
+                        int garbageLen = 16 + theRandom.nextInt(48);
+                        byte[] garbage = new byte[garbageLen];
+                        theRandom.nextBytes(garbage);
 
-                    try (YSMByteBuf outBuf = new YSMByteBuf(Unpooled.buffer())) {
-                        outBuf.writeGarbageHeader(garbageLen, garbage);
-                        outBuf.writeByte((byte) 0x01);
-                        YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(outBuf.toArray(), YsmCrypt.publicKey, true);
-                        state.key1 = result.nextKey();
+                        try (YSMByteBuf outBuf = new YSMByteBuf(Unpooled.buffer())) {
+                            outBuf.writeGarbageHeader(garbageLen, garbage);
+                            outBuf.writeByte((byte) 0x01);
+                            YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(outBuf.toArray(), YsmCrypt.publicKey, true);
+                            state.key1 = result.nextKey();
 
-                        sendModelData(uuid, ByteBuffer.wrap(result.data()), new PendingTransfer());
+                            sendModelData(uuid, ByteBuffer.wrap(result.data()), new PendingTransfer());
+                        }
                     }
                 }
 //                if (callback != null) onAuthDataReceived(null, callback);
@@ -741,8 +835,9 @@ public final class ServerModelManager {
             outBuf.getRawBuf().writeBytes(serverKey);
             outBuf.getRawBuf().writeBytes(state.clientKey);
 
-            outBuf.writeVarInt(state.allowedModels.size());
-            for (ServerModelData model : state.allowedModels) {
+            List<ServerModelData> models = state.allowedModels;
+            outBuf.writeVarInt(models.size());
+            for (ServerModelData model : models) {
                 String sha256 = model.getLoadedModelData().getModelHash();
                 long[] hashes = YsmCrypt.calculateModelHashes(sha256, serverKey);
                 outBuf.writeVarLong(hashes[0]);
@@ -795,6 +890,11 @@ public final class ServerModelManager {
             }
 
             outBuf.writeVarInt(0);  // \0
+            List<byte[]> sums = new ArrayList<>();
+            for (ServerModelData model : models) {
+                sums.add(contentSum(YsmCrypt.calculateModelHashes(model.getLoadedModelData().getModelHash(), serverKey)));
+            }
+            ContentSums.write(outBuf, sums);
 
             YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(outBuf.toArray(), state.clientNextKey, false);
             sendModelData(uuid, ByteBuffer.wrap(result.data()), new PendingTransfer());
@@ -803,20 +903,53 @@ public final class ServerModelManager {
         }
     }
 
+    private static Set<UUID> offeredHashes(PlayerSyncState state) {
+        Set<UUID> offered = new HashSet<>();
+        for (ServerModelData model : state.allowedModels) {
+            long[] hashes = YsmCrypt.calculateModelHashes(model.getLoadedModelData().getModelHash(), serverKey);
+            offered.add(new UUID(hashes[0], hashes[1]));
+        }
+        return offered;
+    }
+
+    /** Cache files that are gone, each told once and not once for every player. */
+    private static final Set<String> toldMissing = ConcurrentHashMap.newKeySet();
+
+    private static void tellMissing(PlayerSyncState state, String fileName) {
+        if (toldMissing.add(fileName)) {
+            String modelId = state.allowedModels.stream().filter(model -> {
+                long[] hashes = YsmCrypt.calculateModelHashes(model.getLoadedModelData().getModelHash(), serverKey);
+                return fileName.equals(String.format("%016x%016x", hashes[0], hashes[1]));
+            }).map(ServerModelData::getModelId).findFirst().orElse("?");
+            YesSteveModel.LOGGER.warn("[YSM] The model {} is not sent: its file {} is gone. Loading the models again writes it anew", modelId, CACHE_SERVER.resolve(fileName));
+        }
+    }
+
     private static void sendPacket05(UUID uuid, PlayerSyncState state, List<long[]> requestedHashes) {
+        Object token = new Object();
+        state.transfer = token;
+        sendModel(uuid, state, token, state.key1, new PendingTransfer(), new ArrayDeque<>(requestedHashes));
+    }
+
+    /** One model, then to the back of the queue: a slow player does not keep the others waiting for the whole list. */
+    private static void sendModel(UUID uuid, PlayerSyncState state, Object token, byte[] key, PendingTransfer transfer, Deque<long[]> waiting) {
+        if (waiting.isEmpty()) {
+            return;
+        }
         YSMThreadPool.submitSync(() -> {
+            boolean goOn = true;
+            threadLimiter.acquireUninterruptibly();
             try {
-                threadLimiter.acquire();
-
-                PendingTransfer transfer = new PendingTransfer();
-
-                for (long[] hashes : requestedHashes) {
+                for (long[] hashes : List.of(waiting.poll())) {
                     long hash1 = hashes[0];
                     long hash2 = hashes[1];
                     String fileName = String.format("%016x%016x", hash1, hash2);
                     Path file = ServerModelManager.CACHE_SERVER.resolve(fileName);
 
-                    if (!Files.exists(file)) continue;
+                    if (!Files.exists(file)) {
+                        tellMissing(state, fileName);
+                        continue;
+                    }
 
                     byte[] fileData = Files.readAllBytes(file);
                     int totalSize = fileData.length;
@@ -825,8 +958,14 @@ public final class ServerModelManager {
                     int chunkSize = (totalSize + chunkCount - 1) / chunkCount;
 
                     int offset = 0;
+                    long lastSuccess = System.nanoTime();
 
                     while (offset < totalSize) {
+                        // The player has left, asked anew, or cannot be reached for ten seconds.
+                        if (state.transfer != token || syncStates.get(uuid) != state || System.nanoTime() - lastSuccess > 10_000_000_000L) {
+                            goOn = false;
+                            return;
+                        }
                         int length = Math.min(chunkSize, totalSize - offset);
 
                         int garbageLen = 16 + theRandom.nextInt(48);
@@ -842,7 +981,7 @@ public final class ServerModelManager {
                             outBuf.writeVarInt(offset);
                             outBuf.writeVarInt(length);
                             outBuf.getRawBuf().writeBytes(fileData, offset, length);
-                            YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(outBuf.toArray(), state.key1, false);
+                            YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(outBuf.toArray(), key, false);
 
 //                            bandwidthLimiter.acquire(result.data().length); //TODO
 
@@ -851,6 +990,7 @@ public final class ServerModelManager {
                             boolean success = sendModelData(uuid, ByteBuffer.wrap(result.data()), transfer);
                             if (success) {
                                 offset += length;
+                                lastSuccess = System.nanoTime();
                             } else {
                                 try { Thread.sleep(5); } catch (InterruptedException e) {}
                             }
@@ -859,8 +999,12 @@ public final class ServerModelManager {
                 }
             } catch (Exception e) {
                 YesSteveModel.LOGGER.error("Failed to send model chunks to " + uuid, e);
+                goOn = false;
             } finally {
                 threadLimiter.release();
+                if (goOn) {
+                    sendModel(uuid, state, token, key, transfer, waiting);
+                }
             }
         });
     }

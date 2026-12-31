@@ -1,19 +1,25 @@
 package com.elfmcys.yesstevemodel.network.message;
 
-import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.capability.PlayerCapability;
+import com.elfmcys.yesstevemodel.event.EntityJoinCallbackEvent;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import rip.ysm.compat.touhoulittlemaid.TouhouMaidCompat;
 import com.elfmcys.yesstevemodel.geckolib3.resource.GeckoLibCache;
-import com.elfmcys.yesstevemodel.molang.parser.ParseException;
-import net.minecraft.client.Minecraft;
+import com.elfmcys.yesstevemodel.geckolib3.core.molang.value.IValue;
+import com.elfmcys.yesstevemodel.network.RemoteNames;
+import com.elfmcys.yesstevemodel.util.RateLimitedLog;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import rip.ysm.api.network.PacketContext;
 
 public class S2CExecuteMolangPacket {
+
+    /** The bridges pass on at most 512; this leaves room for {@code /ysm molang} from a console. */
+    private static final int MAX_EXPRESSION_LENGTH = 4096;
+
+    private static final RateLimitedLog LOG = new RateLimitedLog(30L);
 
     private final int[] entityIds;
 
@@ -39,30 +45,34 @@ public class S2CExecuteMolangPacket {
     }
 
     public static void handle(S2CExecuteMolangPacket message, PacketContext ctx) {
-        if (ctx.isClientSide()) {
-            ctx.enqueueWork(() -> handleCapability(message));
+        if (!ctx.isClientSide()) {
+            return;
+        }
+        if (message.expression.length() > MAX_EXPRESSION_LENGTH) {
+            LOG.warn("Ignored a molang script of " + message.expression.length() + " characters from the server");
+            return;
+        }
+        // The settings of a player (hat, tail) come as scripts, often before the player is in view: they wait like the model does.
+        for (int id : message.entityIds) {
+            EntityJoinCallbackEvent.addScript(id, entity -> execute(entity, id, message.expression));
         }
     }
 
     @Environment(EnvType.CLIENT)
-    public static void handleCapability(S2CExecuteMolangPacket message) {
-        Minecraft minecraft = Minecraft.getInstance();
-        if (minecraft.level == null) {
-            return;
-        }
-        for (int i : message.entityIds) {
-            Entity entity = minecraft.level.getEntity(i);
-            if (entity instanceof Player) {
-                PlayerCapability.get(entity).ifPresent(cap -> {
-                    try {
-                        cap.executeExpression(GeckoLibCache.parseSimpleExpression(message.expression), true, false, null);
-                    } catch (ParseException e) {
-                        YesSteveModel.LOGGER.error("Failed to execute molang " + message.expression, e);
-                    }
-                });
-            } else if (TouhouMaidCompat.isMaidEntity(entity)) {
-                TouhouMaidCompat.playMaidAnimation(entity, message.expression);
-            }
+    private static void execute(Entity entity, int id, String expression) {
+        if (entity instanceof Player) {
+            PlayerCapability.get(entity).ifPresent(cap -> {
+                IValue script;
+                try {
+                    script = RemoteNames.read(id, () -> GeckoLibCache.parseSimpleExpression(expression));
+                } catch (Exception | StackOverflowError e) {
+                    LOG.warn("Failed to parse the molang script " + RateLimitedLog.shorten(expression) + ": " + e);
+                    return;
+                }
+                cap.executeRemoteExpression(script);
+            });
+        } else if (TouhouMaidCompat.isMaidEntity(entity)) {
+            TouhouMaidCompat.playMaidAnimation(entity, expression);
         }
     }
 }

@@ -9,7 +9,9 @@ import it.unimi.dsi.fastutil.objects.Object2FloatOpenHashMap;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.minecraft.nbt.CompoundTag;
+import com.elfmcys.yesstevemodel.client.ClientModelManager;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.Entity;
 import rip.ysm.api.network.PacketContext;
 
@@ -57,6 +59,11 @@ public class S2CSyncProjectileModelPacket {
 
     @Environment(EnvType.CLIENT)
     public static void handleCapability(Entity entity, ProjectileModelCapability capability, Int2FloatOpenHashMap floatMap) {
+        // The server tells this about everything that a player shoots, also about each bullet of a gun mod.
+        Identifier type = entity.getType().builtInRegistryHolder().key().identifier();
+        if (ClientModelManager.getModelContext(capability.getOwnerModelId()).map(model -> !model.getProjectileModels().containsKey(type)).orElse("tacz".equals(type.getNamespace()))) {
+            return;
+        }
         ProjectileCapability.get(entity).ifPresent(projectileCapability -> {
             projectileCapability.updateModelId(capability.getOwnerModelId());
             projectileCapability.setFloatProperties(floatMap);

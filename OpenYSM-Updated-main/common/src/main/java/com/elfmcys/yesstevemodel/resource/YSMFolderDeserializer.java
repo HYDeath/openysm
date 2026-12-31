@@ -12,9 +12,7 @@ import org.joml.Vector4f;
 import rip.ysm.imagestream.avif.AvifDecoder;
 import rip.ysm.imagestream.webp.WebpDecoder;
 
-import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
-import java.io.ByteArrayInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -67,6 +65,17 @@ public class YSMFolderDeserializer implements AutoCloseable {
         this.model.formatVersion = 65535;
     }
 
+    /** Files that the model names, or that would be a part of it, with the reason why they were not read. */
+    private final Map<String, String> notRead = new LinkedHashMap<>();
+    /** Those of them that an arrow or a vehicle cannot do without. */
+    private final Set<String> needed = new HashSet<>();
+
+    /** What the model is without, because it is not in its folder: one sentence for each file, first those that it cannot be used without. */
+    public List<String> notRead() {
+        return notRead.entrySet().stream().sorted(Comparator.comparing(file -> !needed.contains(file.getKey())))
+                .map(file -> "\"" + ModelLimits.shortened(file.getKey(), 120) + "\" " + file.getValue()).toList();
+    }
+
     private byte[] readResource(String relativePath) {
         if (relativePath == null || relativePath.isEmpty()) return null;
         try {
@@ -77,9 +86,14 @@ public class YSMFolderDeserializer implements AutoCloseable {
             byte[] data = null;
 
             if (inMemoryFiles == null) {
-                Path target = rootPath.resolve(relativePath);
-                if (Files.exists(target) && Files.isRegularFile(target)) {
+                Path target = rootPath.resolve(relativePath).normalize();
+                // The names come from the model's own ysm.json: nothing outside of its folder, not by a link either.
+                if (Files.isRegularFile(target) && target.toRealPath().startsWith(rootPath.toRealPath())) {
                     data = Files.readAllBytes(target);
+                } else if (Files.isRegularFile(target)) {
+                    notRead.put(relativePath, target.startsWith(rootPath.normalize()) ? "is a link that leads out of the model's folder" : "is not in the model's folder");
+                } else if (Files.isSymbolicLink(target) && !Files.isDirectory(target)) {
+                    notRead.put(relativePath, "is a link to a file that is not there or cannot be read");
                 }
             } else {
                 data = inMemoryFiles.get(normalizedPath);
@@ -92,8 +106,20 @@ public class YSMFolderDeserializer implements AutoCloseable {
 
         } catch (Exception e) {
             System.err.println("[YSM] Warning: Failed to read resource: " + relativePath);
+            notRead.put(relativePath, "cannot be read");
         }
         return null;
+    }
+
+    /** The model or the texture of an arrow or a vehicle. */
+    private byte[] readNeeded(String relativePath) {
+        byte[] data = readResource(relativePath);
+        if (data == null && relativePath != null && !relativePath.isEmpty()) {
+            String name = relativePath.startsWith("/") ? relativePath.substring(1) : relativePath;
+            notRead.putIfAbsent(name, "is not there");
+            needed.add(name);
+        }
+        return data;
     }
 
     public RawYsmModel deserialize() {
@@ -414,13 +440,13 @@ public class YSMFolderDeserializer implements AutoCloseable {
             }
 
             if (item.has("model")) {
-                byte[] geoData = readResource(item.get("model").getAsString());
+                byte[] geoData = readNeeded(item.get("model").getAsString());
                 if (geoData != null) sub.model = parseGeometry(geoData, 3);
             }
 
             if (item.has("texture")) {
                 String texPath = item.get("texture").isJsonObject() ? item.getAsJsonObject("texture").get("uv").getAsString() : item.get("texture").getAsString();
-                byte[] texData = readResource(texPath);
+                byte[] texData = readNeeded(texPath);
                 if (texData != null) {
                     ImageMeta meta = parseImageMeta(texData, texPath);
                     RawYsmModel.RawTexture rt = new RawYsmModel.RawTexture();
@@ -948,10 +974,17 @@ public class YSMFolderDeserializer implements AutoCloseable {
             return new ImageMeta(w, h, format);
         }
 
+        if (format == 1 || format == 3) { // no reader needed, and which one ImageIO would take is not certain
+            int[] size = PictureSize.of(data);
+            if (size == null) {
+                throw new RuntimeException("Failed to read image dimensions for: " + path);
+            }
+            return new ImageMeta(size[0], size[1], format);
+        }
+
         try {
             BufferedImage img = null;
             switch (format) {
-                case 1, 3 -> img = ImageIO.read(new ByteArrayInputStream(data));
                 case 4 -> img = new WebpDecoder().read(data);
                 case 5 -> img = new AvifDecoder().read(data);
             }

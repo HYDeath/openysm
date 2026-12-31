@@ -47,7 +47,7 @@ public final class ModelReviewScreen extends Screen {
     private boolean confirmReject;
 
     public ModelReviewScreen(Screen parent) {
-        super(Component.literal("模型审核"));
+        super(Component.translatable("gui.yes_steve_model.review.title"));
         this.parent = parent;
     }
 
@@ -60,11 +60,11 @@ public final class ModelReviewScreen extends Screen {
         if (!entries.isEmpty() && selected() == null) {
             select(entries.get(0));
         }
-        addRenderableWidget(new FooterButton(frameRight() - 128, frameTop() + 6, 60, BTN_H, Component.literal("刷新"), () -> {
+        addRenderableWidget(new FooterButton(frameRight() - 128, frameTop() + 6, 60, BTN_H, Component.translatable("gui.yes_steve_model.review.refresh"), () -> {
             ModelReviewState.clearLastResult();
             ModelReviewState.requestList();
         }));
-        addRenderableWidget(new FooterButton(frameRight() - 64, frameTop() + 6, 58, BTN_H, Component.literal("返回"), this::onClose));
+        addRenderableWidget(new FooterButton(frameRight() - 64, frameTop() + 6, 58, BTN_H, Component.translatable("gui.yes_steve_model.review.back"), this::onClose));
 
         ModelReviewState.Entry e = selected();
         if (e == null) {
@@ -73,7 +73,7 @@ public final class ModelReviewScreen extends Screen {
         int x = detailLeft() + 8;
         int w = frameRight() - x - 10;
         int y = actionsTop();
-        addRenderableWidget(new FooterButton(x, y, w, BTN_H, Component.literal("在模型库中打开「" + PENDING_FOLDER + "」试穿"), this::openInModelScreen));
+        addRenderableWidget(new FooterButton(x, y, w, BTN_H, Component.translatable("gui.yes_steve_model.review.try", PENDING_FOLDER), this::openInModelScreen));
         y += STEP;
 
         if (!e.isPrivate()) {
@@ -83,36 +83,44 @@ public final class ModelReviewScreen extends Screen {
             List<String> options = categoryOptions();
             categoryIndex = Math.floorMod(categoryIndex, options.size());
             addRenderableWidget(new FooterButton(fx, y, 18, BTN_H, Component.literal("◀"), () -> cycleCategory(-1)));
-            addRenderableWidget(new FooterButton(fx + 20, y, fw - 40, BTN_H, Component.literal(options.get(categoryIndex)), () -> cycleCategory(1)));
+            addRenderableWidget(new FooterButton(fx + 20, y, fw - 40, BTN_H, isOtherSelected() ? Component.translatable("gui.yes_steve_model.upload.other") : Component.literal(options.get(categoryIndex)), () -> cycleCategory(1)));
             addRenderableWidget(new FooterButton(fx + fw - 18, y, 18, BTN_H, Component.literal("▶"), () -> cycleCategory(1)));
             y += STEP;
             if (isOtherSelected()) {
-                EditBox other = new EditBox(font, fx, y, fw, BTN_H, Component.literal("游戏名"));
-                other.setHint(Component.literal("新的游戏分类名"));
+                EditBox other = new EditBox(font, fx, y, fw, BTN_H, Component.translatable("gui.yes_steve_model.review.game_name"));
+                other.setHint(Component.translatable("gui.yes_steve_model.review.game_name.hint"));
                 other.setMaxLength(80); // server keeps 40 whole characters; 40 UTF-16 units could split an emoji
                 other.setValue(otherGame);
                 other.setResponder(v -> otherGame = v);
                 addRenderableWidget(other);
                 y += STEP;
             }
-            EditBox characterBox = new EditBox(font, fx, y, fw, BTN_H, Component.literal("角色"));
+            EditBox characterBox = new EditBox(font, fx, y, fw, BTN_H, Component.translatable("gui.yes_steve_model.review.character"));
             characterBox.setMaxLength(80); // server keeps 40 whole characters; 40 UTF-16 units could split an emoji
             characterBox.setValue(character);
             characterBox.setResponder(v -> character = v);
             addRenderableWidget(characterBox);
             y += STEP + 2;
         }
-        EditBox reasonBox = new EditBox(font, x, y, w, BTN_H, Component.literal("拒绝原因"));
-        reasonBox.setHint(Component.literal("拒绝原因（会发给上传者，可不填）"));
+        EditBox reasonBox = new EditBox(font, x, y, w, BTN_H, Component.translatable("gui.yes_steve_model.review.reason"));
+        reasonBox.setHint(Component.translatable("gui.yes_steve_model.review.reason.hint"));
         reasonBox.setMaxLength(120);
         reasonBox.setValue(reason);
         reasonBox.setResponder(v -> reason = v);
         addRenderableWidget(reasonBox);
         y += STEP;
         int half = (w - 4) / 2;
-        addRenderableWidget(new FooterButton(x, y, half, BTN_H + 2, Component.literal("✔ 通过"), this::approve));
+        addRenderableWidget(new FooterButton(x, y, half, BTN_H + 2, Component.translatable("gui.yes_steve_model.review.approve"), this::approve));
         addRenderableWidget(new FooterButton(x + half + 4, y, w - half - 4, BTN_H + 2,
-                Component.literal(confirmReject ? "再点一次确认拒绝" : "✘ 拒绝并删除"), this::reject));
+                Component.translatable(confirmReject ? "gui.yes_steve_model.review.reject.again" : "gui.yes_steve_model.review.reject"), this::reject));
+    }
+
+    private static String tr(String key, Object... values) {
+        return Component.translatable("gui.yes_steve_model.review." + key, values).getString();
+    }
+
+    private static String kind(ModelReviewState.Entry e) {
+        return Component.translatable(e.isPrivate() ? "gui.yes_steve_model.upload.private" : "gui.yes_steve_model.upload.public").getString();
     }
 
     private int actionsTop() {
@@ -193,7 +201,7 @@ public final class ModelReviewScreen extends Screen {
             List<String> options = categoryOptions();
             game = isOtherSelected() ? otherGame.strip() : options.get(Math.floorMod(categoryIndex, options.size()));
             if (game.isEmpty()) {
-                ModelReviewState.onResult(false, "请选择或填写游戏分类");
+                ModelReviewState.onResult(false, tr("need.game"));
                 return;
             }
         }
@@ -255,18 +263,18 @@ public final class ModelReviewScreen extends Screen {
     @Override
     public void extractRenderState(GuiGraphicsExtractor g, int mx, int my, float partial) {
         g.fill(0, 0, width, height, BACKDROP);
-        text(g, font, "模型审核", frameLeft() + 8, frameTop() + 10, 200, TEXT);
+        text(g, font, tr("title"), frameLeft() + 8, frameTop() + 10, 200, TEXT);
         ModelReviewState.Info info = ModelReviewState.info();
 
         int left = listLeft();
         int right = listRight();
         int bottom = frameBottom() - 24;
-        panel(g, font, left, top(), right, bottom, "待审核", entries.size() + " 个");
+        panel(g, font, left, top(), right, bottom, tr("pending"), tr("count", entries.size()));
         int top = top() + 18;
         int rows = visibleRows();
         scroll = Math.max(0, Math.min(scroll, Math.max(0, entries.size() - rows)));
         if (entries.isEmpty()) {
-            text(g, font, "没有待审核的模型", left + 8, top + 6, right - left - 16, MUTED);
+            text(g, font, tr("none"), left + 8, top + 6, right - left - 16, MUTED);
         }
         for (int i = 0; i < rows && scroll + i < entries.size(); i++) {
             ModelReviewState.Entry e = entries.get(scroll + i);
@@ -275,14 +283,14 @@ public final class ModelReviewScreen extends Screen {
             boolean sel = e.id().equals(selectedId);
             g.fill(left + 2, y, right - 4, y + ROW_H - 2, sel ? ROW_SELECTED : hover ? ROW_HOVER : ROW);
             text(g, font, e.name(), left + 6, y + 3, right - left - 60, TEXT);
-            textRight(g, font, e.isPrivate() ? "私人" : "公开", right - 8, y + 3, 50, e.isPrivate() ? INFO : DIRTY);
+            textRight(g, font, kind(e), right - 8, y + 3, 50, e.isPrivate() ? INFO : DIRTY);
             String sub = e.uploader() + (e.isPrivate() ? "" : " · " + e.game() + " · " + e.character());
             text(g, font, sub, left + 6, y + 13, right - left - 14, SUB);
         }
         scrollbar(g, right - 3, top, top + rows * ROW_H, entries.size(), rows, scroll);
 
         int dl = detailLeft();
-        panel(g, font, dl, top(), frameRight() - 6, bottom, "详情", "");
+        panel(g, font, dl, top(), frameRight() - 6, bottom, tr("details"), "");
         ModelReviewState.Entry e = selected();
         if (e != null) {
             int x = dl + 8;
@@ -290,26 +298,26 @@ public final class ModelReviewScreen extends Screen {
             int y = top() + 21;
             text(g, font, e.name(), x, y, w, TEXT);
             y += 12;
-            text(g, font, "上传者：" + e.uploader() + "    类型：" + (e.isPrivate() ? "私人" : "公开"), x, y, w, SUB);
+            text(g, font, tr("uploader", e.uploader(), kind(e)), x, y, w, SUB);
             y += 11;
-            text(g, font, e.isPrivate() ? "通过后放进 " + e.uploader() + " 的个人文件夹" : "玩家填写：" + e.game() + " · " + e.character(), x, y, w, SUB);
+            text(g, font, e.isPrivate() ? tr("private.note", e.uploader()) : tr("filled", e.game(), e.character()), x, y, w, SUB);
             y += 11;
-            text(g, font, "大小：" + ModelUploadSession.formatBytes(e.size())
-                    + "    提交于：" + new SimpleDateFormat("MM-dd HH:mm").format(new Date(e.submittedAt())), x, y, w, SUB);
+            text(g, font, tr("size", ModelUploadSession.formatBytes(e.size()),
+                    new SimpleDateFormat("MM-dd HH:mm").format(new Date(e.submittedAt()))), x, y, w, SUB);
             y += 11;
-            text(g, font, "模型 ID：" + e.modelId(), x, y, w, MUTED);
+            text(g, font, tr("id", e.modelId()), x, y, w, MUTED);
             if (!e.isPrivate()) {
                 int fy = actionsTop() + STEP + 4;
-                text(g, font, "分类", x, fy, 38, TEXT);
+                text(g, font, tr("category"), x, fy, 38, TEXT);
                 fy += STEP;
                 if (isOtherSelected()) {
-                    text(g, font, "新分类", x, fy, 38, TEXT);
+                    text(g, font, tr("category.new"), x, fy, 38, TEXT);
                     fy += STEP;
                 }
-                text(g, font, "角色", x, fy, 38, TEXT);
+                text(g, font, tr("character"), x, fy, 38, TEXT);
             }
         } else if (info != null && !info.reviewer()) {
-            text(g, font, "你没有审核权限", dl + 8, top() + 24, frameRight() - dl - 20, ERROR);
+            text(g, font, tr("not_allowed"), dl + 8, top() + 24, frameRight() - dl - 20, ERROR);
         }
 
         String result = ModelReviewState.lastResult();

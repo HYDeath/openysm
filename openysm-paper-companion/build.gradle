@@ -15,6 +15,14 @@ dependencies {
     // YsmClickAction 必须继承 FancyNpcs 的 NpcAction（抽象类，反射造不出来），所以编译期要它的 API。
     // 只 compileOnly：jar 里不带 FancyNpcs 的类，服务端没装时这个类不会被加载。
     compileOnly files('libs/fn-v2-api-2.12.1+380.jar')
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testImplementation 'io.papermc.paper:paper-api:26.3.build.226-stable'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4'
+}
+
+test {
+    useJUnitPlatform()
 }
 
 tasks.withType(JavaCompile).configureEach {

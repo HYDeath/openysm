@@ -9,6 +9,9 @@ import static sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
 
 public final class ZstdUtil {
 
+    /** No model is anywhere near this once unpacked (the largest known one is 5 MB). */
+    public static final int MAX_UNPACKED = 256 << 20;
+
     private ZstdUtil() {}
 
     public static byte[] compress(byte[] input, int level) {
@@ -50,15 +53,22 @@ public final class ZstdUtil {
         ZstdDecompressor decompressor = new ZstdDecompressor();
         long size = decompressor.getDecompressedSize(input, offset, length);
         if (size >= 0) {
+            // A block has three bytes of head at least and unfolds to 128 KB at most.
+            if (size > MAX_UNPACKED || size > (length / 3 + 1L) * (128 << 10)) {
+                throw new MalformedInputException(0, length + " bytes claim to unpack to " + size);
+            }
             byte[] output = new byte[(int) size];
-            decompressor.decompress(input, offset, length, output, 0, output.length);
-            return output;
+            int unpacked = decompressor.decompress(input, offset, length, output, 0, output.length);
+            return unpacked == output.length ? output : Arrays.copyOf(output, unpacked);
         }
         try (ZstdInputStream in = new ZstdInputStream(new ByteArrayInputStream(input, offset, length))) {
-            TrimmableByteArrayOutputStream baos = new TrimmableByteArrayOutputStream(Math.max(64 * 1024, length * 2));
+            TrimmableByteArrayOutputStream baos = new TrimmableByteArrayOutputStream((int) Math.clamp(length * 2L, 64 * 1024, MAX_UNPACKED));
             byte[] buf = new byte[64 * 1024];
             int read;
             while ((read = in.read(buf)) != -1) {
+                if (baos.size() + (long) read > MAX_UNPACKED) {
+                    throw new MalformedInputException(0, length + " bytes unpack to more than " + MAX_UNPACKED);
+                }
                 baos.write(buf, 0, read);
             }
             return baos.toTrimmedArray();

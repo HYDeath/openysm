@@ -29,7 +29,14 @@ public class HashMapStruct implements Struct {
 
     @Override
     public void putProperty(int name, Object value) {
-        properties.put(name, value);
+        if (properties.size() < MAX_FIELDS || properties.containsKey(name)) {
+            properties.put(name, value);
+        }
+    }
+
+    @Override
+    public int size() {
+        return properties.size();
     }
 
     @Override

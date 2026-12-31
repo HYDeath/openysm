@@ -71,9 +71,9 @@ public class AnimationContext<TEntity> implements IContext<TEntity> {
         if (entity instanceof Player) {
             PlayerCapability.get((Player) entity).ifPresent(cap -> this.foreignStorage = cap.getPropertyGetter());
         } else if (entity instanceof Projectile) {
-            ProjectileCapability.get((Projectile) entity).ifPresent(cap -> this.foreignStorage = cap.getPropertyGetter());
+            ProjectileCapability.findExisting((Projectile) entity).ifPresent(cap -> this.foreignStorage = cap.getPropertyGetter());
         } else if (entity instanceof Entity) {
-            VehicleCapability.get((Entity) entity).ifPresent(cap -> this.foreignStorage = cap.getPropertyGetter());
+            VehicleCapability.findExisting((Entity) entity).ifPresent(cap -> this.foreignStorage = cap.getPropertyGetter());
         }
     }
 

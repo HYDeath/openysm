@@ -40,6 +40,16 @@ public class VariableStorage implements IScopedVariableStorage, IForeignVariable
         }
     }
 
+    /** Takes over numbers and words that {@code other} has under these names; what it does not have stays as it is here. */
+    public void copyFrom(VariableStorage other, int[] names) {
+        for (int name : names) {
+            VariableValueHolder theirs = other.scopedMap.get(name);
+            if (theirs != null && (theirs.value instanceof Number || theirs.value instanceof Boolean || theirs.value instanceof String)) {
+                setScoped(name, theirs.value);
+            }
+        }
+    }
+
     public TempVariableStorage getLocalVariables() {
         return this.localVariables;
     }

@@ -170,6 +170,11 @@ public abstract class LivingAnimatable<T extends LivingEntity> extends GeoEntity
         }
     }
 
+    /** The model of now has set its variables to what they are at its start. */
+    protected final boolean hasStarted() {
+        return getCurrentModel() != null && !this.needsInit;
+    }
+
     public ConditionManager getModelConfig() {
         return getModelAssembly().getAnimationBundle().getConditionManager();
     }
@@ -210,6 +215,14 @@ public abstract class LivingAnimatable<T extends LivingEntity> extends GeoEntity
 
     public String getCurrentTextureName() {
         return isModelReady() ? this.currentTextureName : getModelAssembly().getAnimationBundle().getTextures().getKeyAt(0);
+    }
+
+    /**
+     * The texture that was chosen, for telling it to a server. {@link #getCurrentTextureName} says what is drawn: as long as the model
+     * or its picture is still loading, that is a texture of another model. A model may name no default, then the choice is empty.
+     */
+    public String getWantedTextureName() {
+        return this.currentTextureName != null && !this.currentTextureName.isBlank() ? this.currentTextureName : getCurrentTextureName();
     }
 
     @Override

@@ -17,6 +17,10 @@ public interface ExpressionEvaluator<TEntity> extends ExecutionContext<TEntity> 
         return evaluator(ObjectBinding.EMPTY);
     }
 
+    /** Set while a script that another client sent is run; null for the scripts of the models. */
+    default void setRemoteAllowance(@Nullable RemoteAllowance allowance) {
+    }
+
     default float evalAsFloat(@NotNull Expression expression) {
         return ValueConversions.asFloat(eval(expression));
     }

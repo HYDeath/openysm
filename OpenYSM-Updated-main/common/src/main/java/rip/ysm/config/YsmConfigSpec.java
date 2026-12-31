@@ -1,21 +1,30 @@
 package rip.ysm.config;
 
 import dev.architectury.platform.Platform;
+import net.fabricmc.api.EnvType;
+import org.apache.logging.log4j.LogManager;
 
 import java.util.ArrayDeque;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.Properties;
 import java.util.StringJoiner;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Client config persisted to {@code config/yes_steve_model-client.properties}.
+ * Options persisted to {@code config/yes_steve_model-client.properties}, or on a dedicated server to
+ * {@code config/yes_steve_model-server.properties}, which is written with the defaults at the first start.
  *
  * This used to live in {@code net.minecraftforge.common.ForgeConfigSpec}. Modpacks that also
  * ship Forge Config API Port load that mod's real class first, and its {@code set()} throws
@@ -27,12 +36,39 @@ public class YsmConfigSpec {
     private static final Properties VALUES = new Properties();
     private static final List<ConfigValue<?>> REGISTERED_VALUES = new ArrayList<>();
     private static boolean loaded;
+    private static final Pattern LIST_ENTRY = Pattern.compile("\\s*(?:\"([^\"]*)\"|'([^']*)'|([^,]*))\\s*(?:,|$)");
+    /** Where a value of the file that is not used as it stands is told. */
+    static Consumer<String> report = LogManager.getLogger("yes_steve_model")::warn;
 
     private static Path configPath() {
         try {
-            return Platform.getConfigFolder().resolve("yes_steve_model-client.properties");
+            return Platform.getConfigFolder().resolve(Platform.getEnv() == EnvType.SERVER ? "yes_steve_model-server.properties" : "yes_steve_model-client.properties");
         } catch (Throwable ignored) {
             return Path.of("config", "yes_steve_model-client.properties");
+        }
+    }
+
+    /** A dedicated server has no page for its options: put them into a file with a line about each. A file that is there stays as it is. */
+    public static void writeServerFile(ConfigValue<?>... values) {
+        writeOnce(configPath(), values);
+    }
+
+    static void writeOnce(Path path, ConfigValue<?>... values) {
+        if (Files.exists(path)) {
+            return;
+        }
+        StringBuilder text = new StringBuilder("# Yes Steve Model, options of this server. Restart the server after a change.\n");
+        for (ConfigValue<?> value : values) {
+            text.append('\n');
+            for (String line : value.comments) {
+                text.append("# ").append(line).append('\n');
+            }
+            text.append(value.getPath()).append('=').append(value.get()).append('\n');
+        }
+        try {
+            Files.createDirectories(path.toAbsolutePath().getParent());
+            Files.writeString(path, text);
+        } catch (IOException ignored) { // the defaults hold without a file as well
         }
     }
 
@@ -42,10 +78,13 @@ public class YsmConfigSpec {
         }
         loaded = true;
         Path path = configPath();
+        if (!Files.exists(path)) { // a server that was given its options in the file of the client keeps them
+            path = path.resolveSibling("yes_steve_model-client.properties");
+        }
         if (Files.isRegularFile(path)) {
             try (InputStream in = Files.newInputStream(path)) {
-                VALUES.load(in);
-            } catch (IOException ignored) {
+                VALUES.load(new InputStreamReader(in, StandardCharsets.UTF_8)); // names of models typed by hand
+            } catch (IOException | IllegalArgumentException ignored) {
             }
         }
     }
@@ -57,10 +96,7 @@ public class YsmConfigSpec {
     private static synchronized void saveAll() {
         loadAll();
         for (ConfigValue<?> value : REGISTERED_VALUES) {
-            Object object = value.get();
-            if (object instanceof Boolean || object instanceof Number || object instanceof String || object instanceof Enum<?>) {
-                VALUES.setProperty(value.getPath(), object.toString());
-            }
+            put(VALUES, value.getPath(), value.get());
         }
         try {
             Path path = configPath();
@@ -72,11 +108,85 @@ public class YsmConfigSpec {
         }
     }
 
+    static void put(Properties values, String path, Object object) {
+        if (object instanceof Boolean || object instanceof Number || object instanceof String || object instanceof Enum<?>) {
+            values.setProperty(path, object.toString());
+        } else if (object instanceof List<?> list) {
+            if (list.isEmpty()) {
+                values.remove(path);
+            } else {
+                values.setProperty(path, String.join(",", list.stream().map(String::valueOf).map(entry -> entry.contains(",") ? '"' + entry + '"' : entry).toList()));
+            }
+        }
+    }
+
+    /** The text of the file as a value of the kind of the default; the default itself when the text is none. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static <T> T read(String path, String text, T defaultValue) {
+        String raw = text.trim();
+        try {
+            if (defaultValue instanceof Boolean) {
+                if (raw.equalsIgnoreCase("true") || raw.equalsIgnoreCase("false")) {
+                    return (T) Boolean.valueOf(raw);
+                }
+            } else if (defaultValue instanceof Integer) {
+                return (T) Integer.valueOf(raw);
+            } else if (defaultValue instanceof Double) {
+                Double number = Double.valueOf(raw);
+                if (!number.isNaN()) {
+                    return (T) number;
+                }
+            } else if (defaultValue instanceof String) {
+                return (T) raw;
+            } else if (defaultValue instanceof List<?>) {
+                return (T) readList(raw);
+            } else if (defaultValue instanceof Enum<?> enumValue) {
+                return (T) Enum.valueOf((Class) enumValue.getDeclaringClass(), raw.toUpperCase(Locale.ROOT));
+            }
+        } catch (IllegalArgumentException ignored) {
+        }
+        tell(path, raw, defaultValue);
+        return defaultValue;
+    }
+
+    /** Both ways of writing: a, b and ["a", "b"]. */
+    private static List<String> readList(String raw) {
+        if (raw.startsWith("[") && raw.endsWith("]")) {
+            raw = raw.substring(1, raw.length() - 1);
+        }
+        List<String> entries = new ArrayList<>();
+        Matcher matcher = LIST_ENTRY.matcher(raw);
+        while (matcher.lookingAt()) {
+            String entry = matcher.group(1) != null ? matcher.group(1) : matcher.group(2) != null ? matcher.group(2) : matcher.group(3);
+            if (!entry.isBlank()) {
+                entries.add(entry.trim());
+            }
+            if (matcher.end() == raw.length()) {
+                break;
+            }
+            matcher.region(matcher.end(), raw.length());
+        }
+        return List.copyOf(entries);
+    }
+
+    private static void tell(String path, Object text, Object used) {
+        report.accept("[YSM] option " + path + ": \"" + text + "\" in the file cannot be used, " + used + " is used instead");
+    }
+
     public static class Builder {
         private final Deque<String> path = new ArrayDeque<>();
+        private final List<String> comments = new ArrayList<>();
 
+        /** Belongs to the option defined next. */
         public Builder comment(String comment) {
+            comments.add(comment);
             return this;
+        }
+
+        private <V extends ConfigValue<?>> V commented(V value) {
+            ((ConfigValue<?>) value).comments = List.copyOf(comments);
+            comments.clear();
+            return value;
         }
 
         public Builder push(String name) {
@@ -92,23 +202,23 @@ public class YsmConfigSpec {
         }
 
         public BooleanValue define(String name, boolean defaultValue) {
-            return new BooleanValue(key(name), defaultValue);
+            return commented(new BooleanValue(key(name), defaultValue));
         }
 
         public IntValue defineInRange(String name, int defaultValue, int min, int max) {
-            return new IntValue(key(name), defaultValue, min, max);
+            return commented(new IntValue(key(name), defaultValue, min, max));
         }
 
         public DoubleValue defineInRange(String name, double defaultValue, double min, double max) {
-            return new DoubleValue(key(name), defaultValue, min, max);
+            return commented(new DoubleValue(key(name), defaultValue, min, max));
         }
 
         public <T> ConfigValue<T> define(String name, T defaultValue) {
-            return new ConfigValue<>(key(name), defaultValue);
+            return commented(new ConfigValue<>(key(name), defaultValue));
         }
 
         public <T extends Enum<T>> EnumValue<T> defineEnum(String name, T defaultValue) {
-            return new EnumValue<>(key(name), defaultValue);
+            return commented(new EnumValue<>(key(name), defaultValue));
         }
 
         public YsmConfigSpec build() {
@@ -131,6 +241,7 @@ public class YsmConfigSpec {
     public static class ConfigValue<T> {
         private final String path;
         private T value;
+        private List<String> comments = List.of();
 
         public ConfigValue(String path, T defaultValue) {
             this.path = path;
@@ -160,31 +271,17 @@ public class YsmConfigSpec {
             saveAll();
         }
 
-        @SuppressWarnings("unchecked")
         private T load(String path, T defaultValue) {
             String raw = VALUES.getProperty(path);
-            if (raw == null || defaultValue == null) {
-                return defaultValue;
+            return raw == null || defaultValue == null ? defaultValue : read(path, raw, defaultValue);
+        }
+
+        /** What came out of the file can be outside the range. */
+        void bringBack(T inRange) {
+            if (!value.equals(inRange)) {
+                tell(path, value, inRange);
+                value = inRange;
             }
-            try {
-                if (defaultValue instanceof Boolean) {
-                    return (T) Boolean.valueOf(raw);
-                }
-                if (defaultValue instanceof Integer) {
-                    return (T) Integer.valueOf(raw);
-                }
-                if (defaultValue instanceof Double) {
-                    return (T) Double.valueOf(raw);
-                }
-                if (defaultValue instanceof String) {
-                    return (T) raw;
-                }
-                if (defaultValue instanceof Enum<?> enumValue) {
-                    return (T) Enum.valueOf((Class) enumValue.getDeclaringClass(), raw);
-                }
-            } catch (Exception ignored) {
-            }
-            return defaultValue;
         }
     }
 
@@ -202,6 +299,7 @@ public class YsmConfigSpec {
             super(path, defaultValue);
             this.min = min;
             this.max = max;
+            bringBack(Math.max(min, Math.min(max, get())));
         }
 
         @Override
@@ -218,6 +316,7 @@ public class YsmConfigSpec {
             super(path, defaultValue);
             this.min = min;
             this.max = max;
+            bringBack(Math.max(min, Math.min(max, get())));
         }
 
         @Override

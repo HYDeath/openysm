@@ -1,12 +1,11 @@
 package rip.ysm.gui.components;
 
 import com.elfmcys.yesstevemodel.capability.PlayerCapability;
+import com.elfmcys.yesstevemodel.client.ClientModelManager;
 import com.elfmcys.yesstevemodel.client.entity.PlayerPreviewEntity;
 import com.elfmcys.yesstevemodel.client.gui.ModelMetadataPresenter;
 import com.elfmcys.yesstevemodel.client.renderer.ModelPreviewRenderer;
 import com.elfmcys.yesstevemodel.geckolib3.core.molang.util.StringPool;
-import com.elfmcys.yesstevemodel.network.NetworkHandler;
-import com.elfmcys.yesstevemodel.network.message.C2SRequestSwitchModelPacket;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -54,23 +53,6 @@ public final class TextureGrid extends OptionRow<Object> {
     public void setWidth(int w) {
         super.setWidth(w);
         this.height = rows() * (TEX_BTN_H + TEX_GAP) - TEX_GAP;
-    }
-
-    public void collectBlurRegions(List<int[]> out, int rowScroll, int areaTop, int areaBottom) {
-        int c = cols();
-        int slotW = TEX_BTN_W + TEX_GAP;
-        int slotH = TEX_BTN_H + TEX_GAP;
-        for (int i = 0; i < textureNames.size(); i++) {
-            int col = i % c;
-            int row = i / c;
-            int x = getX() + col * slotW;
-            int y = getY() + row * slotH - rowScroll;
-            int yBot = y + TEX_BTN_H;
-            if (yBot <= areaTop || y >= areaBottom) continue;
-            int top = Math.max(y, areaTop);
-            int bot = Math.min(yBot, areaBottom);
-            out.add(new int[]{x, top, TEX_BTN_W, bot - top});
-        }
     }
 
     @Override
@@ -144,7 +126,7 @@ public final class TextureGrid extends OptionRow<Object> {
         if (mc.player == null) return;
         PlayerCapability.get(mc.player).ifPresent(cap -> {
             cap.setCurrentTexture(name);
-            NetworkHandler.sendToServer(new C2SRequestSwitchModelPacket(owner.modelId, name));
+            ClientModelManager.sendPick(owner.modelId, name);
         });
     }
 }

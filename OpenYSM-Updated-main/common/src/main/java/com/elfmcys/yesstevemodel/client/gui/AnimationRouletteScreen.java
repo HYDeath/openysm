@@ -66,6 +66,9 @@ public class AnimationRouletteScreen extends Screen {
 
     private static final String SUBMENU_PREFIX = "#";
 
+    /** Room for the path between the buttons "<" and ">". */
+    private static final int PATH_WIDTH = 82;
+
     private static final String RETURN_KEY = "#return";
 
     private static final String CONFIG_TITLE_FORMAT = "properties.extra_animation_buttons.%s.config_forms.%d.title";
@@ -379,9 +382,13 @@ public class AnimationRouletteScreen extends Screen {
 
     public void extractRenderState(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY, float partialTick) {
         int scrolledMouseY;
-        guiGraphics.centeredText(this.font, Component.translatable("gui.yes_steve_model.roulette.path", StringUtils.joinWith(" > ", navigationStack.stream().map((v0) -> {
+        String path = Component.translatable("gui.yes_steve_model.roulette.path", StringUtils.joinWith(" > ", navigationStack.stream().map((v0) -> {
             return v0.getLeft();
-        }).toArray())), this.centerX + 195, this.centerY - 100, -1);
+        }).toArray())).getString();
+        if (this.font.width(path) > PATH_WIDTH) { // the two buttons beside it would cover the ends; the end of the path tells most
+            path = "…" + this.font.plainSubstrByWidth(path, PATH_WIDTH - this.font.width("…"), true);
+        }
+        guiGraphics.centeredText(this.font, path, this.centerX + 197, this.centerY - 100, -1);
         renderRadialBackground(guiGraphics, mouseX, mouseY);
         renderRadialButtons(guiGraphics);
         renderPageInfo(guiGraphics);
@@ -430,7 +437,8 @@ public class AnimationRouletteScreen extends Screen {
         guiGraphics.centeredText(this.font, String.format("%d/%d", Integer.valueOf(this.currentNavEntry.getRight().intValue() + 1), Integer.valueOf(((this.currentProperties.size() - 1) / 8) + 1)), this.centerX + 197, this.centerY - 83, rip.ysm.compat.mc.LegacyFormat.packedColor(ChatFormatting.AQUA));
     }
 
-    public boolean mouseScrolled(double mouseX, double mouseY, double delta) {
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double deltaX, double delta) {
         if (delta < 0.0d) {
             if (mouseX < this.centerX + 110) {
                 nextPage();

@@ -26,6 +26,16 @@ public final class YSMThreadPool {
         return EXECUTOR.submit(callable);
     }
 
+    /**
+     * Does the job on this thread when no worker has begun with it yet; one that is being done is left alone and still has to be
+     * waited for. The worker that comes to it later finds it done.
+     */
+    public static void runIfWaiting(Future<?> job) {
+        if (job instanceof RunnableFuture<?> task) {
+            task.run();
+        }
+    }
+
     public static Future<?> submitSync(Runnable runnable) {
         return SYNC_EXECUTOR.submit(runnable);
     }

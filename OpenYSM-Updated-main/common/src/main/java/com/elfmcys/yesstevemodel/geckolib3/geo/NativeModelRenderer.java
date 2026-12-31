@@ -34,6 +34,11 @@ public class NativeModelRenderer {
     }
 
     public static void renderMesh(VertexConsumer buffer, PoseStack.Pose pose, GeoModel model, float[] boneParams, float[] stateBuffer, int textureIndex, int renderPartMask, int packedLight, int packedOverlay, float red, float green, float blue, float alpha, Identifier textureLocation) {
+        renderMesh(buffer, pose, model, boneParams, stateBuffer, null, textureIndex, renderPartMask, packedLight, packedOverlay, red, green, blue, alpha, textureLocation);
+    }
+
+    /** @param poseCache the cache of the model instance that owns {@code boneParams}, or null */
+    public static void renderMesh(VertexConsumer buffer, PoseStack.Pose pose, GeoModel model, float[] boneParams, float[] stateBuffer, @org.jetbrains.annotations.Nullable PoseCache poseCache, int textureIndex, int renderPartMask, int packedLight, int packedOverlay, float red, float green, float blue, float alpha, Identifier textureLocation) {
         OculusCompat.updatePBRState();
         boolean isFirstPersonHand = ModelPreviewRenderer.isFirstPersonOnRenderThread();
         boolean isPreview = ModelPreviewRenderer.isPreview() || ModelPreviewRenderer.isExtraPlayer() || isFirstPersonHand;
@@ -91,6 +96,7 @@ public class NativeModelRenderer {
                     model,
                     boneParams,
                     stateBuffer,
+                    poseCache,
                     textureIndex,
                     renderPartMask,
                     packedLight,
@@ -109,6 +115,7 @@ public class NativeModelRenderer {
             GeoModel mesh,
             float[] boneParams,
             float[] stateBuffer,
+            @org.jetbrains.annotations.Nullable PoseCache poseCache,
             int textureIndex, int renderPartMask,
             int packedLight, int packedOverlay,
             float r, float g, float b, float a,
@@ -119,7 +126,7 @@ public class NativeModelRenderer {
         long started = com.elfmcys.yesstevemodel.client.perf.YsmPerf.start();
         int emitted;
         if (fastReady(mesh, pose, boneParams, stateBuffer, renderPartMask, packedLight, packedOverlay, r, g, b, a)) {
-            emitted = emitFast(vertexConsumer, pose, mesh, boneParams, stateBuffer, renderPartMask, packColor(r, g, b, a), packedLight, packedOverlay, !OculusCompat.isShaderPackInUse());
+            emitted = emitFast(vertexConsumer, pose, mesh, boneParams, stateBuffer, poseCache, renderPartMask, packColor(r, g, b, a), packedLight, packedOverlay, !OculusCompat.isShaderPackInUse());
         } else {
             emitted = emitSlow(vertexConsumer, pose, mesh, boneParams, stateBuffer, renderPartMask, packedLight, packedOverlay, r, g, b, a, !OculusCompat.isShaderPackInUse());
         }
@@ -134,20 +141,23 @@ public class NativeModelRenderer {
      * Bone matrices only. Vertex emission happens later, straight into the final consumer.
      * Returns false when the fast path is off or the first-draw check rejected this model.
      */
-    public static boolean fillFrame(SkinFrame frame, PoseStack.Pose pose, GeoModel mesh, float[] boneParams, float[] stateBuffer, int renderPartMask, int packedLight, int packedOverlay, float r, float g, float b, float a) {
+    public static boolean fillFrame(SkinFrame frame, PoseStack.Pose pose, GeoModel mesh, float[] boneParams, float[] stateBuffer, @org.jetbrains.annotations.Nullable PoseCache poseCache, int renderPartMask, int packedLight, int packedOverlay, float r, float g, float b, float a) {
         if (!fastReady(mesh, pose, boneParams, stateBuffer, renderPartMask, packedLight, packedOverlay, r, g, b, a)) {
             return false;
         }
         long started = com.elfmcys.yesstevemodel.client.perf.YsmPerf.start();
         boolean doubleSided = !OculusCompat.isShaderPackInUse();
-        MeshScratch scratch = prepareBones(pose, mesh, boneParams, stateBuffer);
         int bones = mesh.bakedBones.size();
         if (frame.mats.length < bones * 16 || frame.norms.length < bones * 9 || frame.visible.length < bones) {
             return false;
         }
-        System.arraycopy(scratch.boneMats, 0, frame.mats, 0, bones * 16);
-        System.arraycopy(scratch.boneNorms, 0, frame.norms, 0, bones * 9);
-        System.arraycopy(scratch.visible, 0, frame.visible, 0, bones);
+        boolean cached = fillFromCache(poseCache, pose, mesh, boneParams, stateBuffer, frame.mats, frame.norms, frame.visible);
+        if (!cached) {
+            MeshScratch scratch = prepareBones(pose, mesh, boneParams, stateBuffer);
+            System.arraycopy(scratch.boneMats, 0, frame.mats, 0, bones * 16);
+            System.arraycopy(scratch.boneNorms, 0, frame.norms, 0, bones * 9);
+            System.arraycopy(scratch.visible, 0, frame.visible, 0, bones);
+        }
         frame.mesh = mesh;
         frame.boneCount = bones;
         frame.mask = renderPartMask;
@@ -156,7 +166,8 @@ public class NativeModelRenderer {
         frame.overlay = packedOverlay;
         frame.doubleSided = doubleSided;
         frame.transFilter = -1;
-        int verts = countVerts(mesh, scratch.visible, renderPartMask, doubleSided);
+        int verts = !com.elfmcys.yesstevemodel.client.perf.YsmPerf.isEnabled() ? 0
+                : cached ? poseCache.verts(renderPartMask, doubleSided) : countVerts(mesh, frame.visible, renderPartMask, doubleSided);
         com.elfmcys.yesstevemodel.client.perf.YsmPerf.addSkin(com.elfmcys.yesstevemodel.client.perf.YsmPerf.elapsed(started), verts);
         return true;
     }
@@ -258,8 +269,16 @@ public class NativeModelRenderer {
         return emitted;
     }
 
-    private static int emitFast(VertexConsumer consumer, PoseStack.Pose pose, GeoModel mesh, float[] boneParams, float[] stateBuffer, int renderPartMask, int color, int packedLight, int packedOverlay, boolean doubleSided) {
-        MeshScratch scratch = prepareBones(pose, mesh, boneParams, stateBuffer);
+    private static int emitFast(VertexConsumer consumer, PoseStack.Pose pose, GeoModel mesh, float[] boneParams, float[] stateBuffer, @org.jetbrains.annotations.Nullable PoseCache poseCache, int renderPartMask, int color, int packedLight, int packedOverlay, boolean doubleSided) {
+        MeshScratch scratch = MeshScratch.local();
+        int bones = mesh.bakedBones.size();
+        scratch.ensurePacked(bones);
+        if (scratch.visible.length < bones) {
+            scratch.prepare(bones);
+        }
+        if (!fillFromCache(poseCache, pose, mesh, boneParams, stateBuffer, scratch.boneMats, scratch.boneNorms, scratch.visible)) {
+            scratch = prepareBones(pose, mesh, boneParams, stateBuffer);
+        }
         return emitBones(consumer, mesh, scratch.visible, scratch.boneMats, scratch.boneNorms, renderPartMask, color, packedLight, packedOverlay, doubleSided, -1);
     }
 
@@ -327,6 +346,91 @@ public class NativeModelRenderer {
                 .forEach(e -> sb.append(String.format("%n   %-22s bones %d/%d  faces %d/%d", e.getKey(), e.getValue()[1], e.getValue()[0], e.getValue()[3], e.getValue()[2])));
         YesSteveModel.LOGGER.info("[YSM-DEBUG] bones visible {}/{}, faces visible {}/{}, boneParams={} floats{}", visibleBones, bones, visibleFaces, totalFaces,
                 boneParams == null ? -1 : boneParams.length, sb);
+    }
+
+    /** Bone matrices from the instance's cache. False: nothing useful was written, take {@link #prepareBones}. */
+    private static boolean fillFromCache(@org.jetbrains.annotations.Nullable PoseCache cache, PoseStack.Pose pose, GeoModel mesh, float[] boneParams, float[] stateBuffer, float[] mats, float[] norms, boolean[] visible) {
+        if (cache == null || !PoseCache.isEnabled() || !PoseCache.affine(pose.pose())) {
+            return false;
+        }
+        try {
+            float[] stateBefore = PoseCache.VERIFY && stateBuffer != null ? stateBuffer.clone() : null;
+            int rebuilt = cache.update(boneParams, stateBuffer);
+            if (rebuilt < 0) {
+                return false;
+            }
+            cache.writeTo(pose.pose(), pose.normal(), mats, norms, visible);
+            com.elfmcys.yesstevemodel.client.perf.YsmPerf.addPose(rebuilt, cache.boneCount());
+            if (PoseCache.VERIFY) {
+                // copies: the immediate path hands in the scratch arrays that prepareBones is about to fill
+                float[] gotMats = mats.clone();
+                float[] gotNorms = norms.clone();
+                boolean[] gotVisible = visible.clone();
+                PoseCheck.compare(mesh, prepareBones(pose, mesh, boneParams, stateBefore), gotMats, gotNorms, gotVisible, stateBuffer, stateBefore, boneParams, rebuilt);
+            }
+            return true;
+        } catch (Throwable t) {
+            PoseCache.disable(t);
+            return false;
+        }
+    }
+
+    /** -Dysm.debug.posecache=verify : the cached matrices against a full rebuild of the same frame. */
+    private static final class PoseCheck {
+        private static long checks, reused, bad, lastLog;
+        private static int logged;
+        private static float worst;
+
+        static void compare(GeoModel mesh, MeshScratch full, float[] mats, float[] norms, boolean[] visible, float[] state, float[] fullState, float[] params, int rebuilt) {
+            int bones = mesh.bakedBones.size();
+            String wrong = null;
+            for (int b = 0; b < bones && wrong == null; b++) {
+                String name = mesh.bakedBones.get(b).name;
+                if (visible[b] != full.visible[b]) {
+                    wrong = name + " visible " + visible[b] + " expected " + full.visible[b];
+                } else if (visible[b] && mesh.fastBoneCount[b] > 0) {
+                    for (int k = 0; k < 16; k++) {
+                        wrong = differs(wrong, name, "matrix", k, mats[b * 16 + k], full.boneMats[b * 16 + k]);
+                    }
+                    for (int k = 0; k < 9; k++) {
+                        wrong = differs(wrong, name, "normal", k, norms[b * 9 + k], full.boneNorms[b * 9 + k]);
+                    }
+                }
+                if (visible[b] && state != null && params[b * 12 + 11] == 1.0f) {
+                    for (int k = 0; k < 3; k++) {
+                        wrong = differs(wrong, name, "pivot", k, state[b * 4 + k], fullState[b * 4 + k]);
+                    }
+                }
+            }
+            checks++;
+            if (rebuilt == 0) {
+                reused++;
+            }
+            if (wrong != null) {
+                bad++;
+            }
+            if (wrong != null && logged++ < 5) {
+                YesSteveModel.LOGGER.error("[YSM] pose cache differs: {} (rebuilt {} of {} bones)", wrong, rebuilt, bones);
+            }
+            long now = System.currentTimeMillis();
+            if (now - lastLog > 5000L) {
+                lastLog = now;
+                logged = 0; // at most five reports per five seconds, so an early burst cannot hide later ones
+                YesSteveModel.LOGGER.info("[YSM] pose cache check: {} poses, {} reused unchanged, {} wrong, largest difference {}", checks, reused, bad, worst);
+            }
+        }
+
+        private static String differs(String wrong, String bone, String what, int k, float got, float want) {
+            if (Float.isNaN(got) && Float.isNaN(want)) {
+                return wrong;
+            }
+            // relative above 1: positions are measured from the camera and grow with the distance
+            float error = java.lang.Math.abs(got - want) / java.lang.Math.max(1.0f, java.lang.Math.abs(want));
+            if (error > worst) {
+                worst = error;
+            }
+            return wrong != null || error <= 1.0e-4f ? wrong : bone + " " + what + "[" + k + "] " + got + " expected " + want;
+        }
     }
 
     private static MeshScratch prepareBones(PoseStack.Pose pose, GeoModel mesh, float[] boneParams, float[] stateBuffer) {
@@ -427,7 +531,7 @@ public class NativeModelRenderer {
         consumer.addVertex(x, y, z, color, uv[u], uv[u + 1], overlay, light, nx, ny, nz);
     }
 
-    private static int countVerts(GeoModel mesh, boolean[] visible, int mask, boolean doubleSided) {
+    static int countVerts(GeoModel mesh, boolean[] visible, int mask, boolean doubleSided) {
         int verts = 0;
         int bones = mesh.bakedBones.size();
         for (int b = 0; b < bones; b++) {
@@ -610,7 +714,7 @@ public class NativeModelRenderer {
         FrontCapture slow = new FrontCapture();
         emitSlow(slow, pose, mesh, boneParams, stateBuffer, mask, light, overlay, r, g, b, a, false);
         FrontCapture fast = new FrontCapture();
-        emitFast(fast, pose, mesh, boneParams, stateBuffer, mask, packColor(r, g, b, a), light, overlay, false);
+        emitFast(fast, pose, mesh, boneParams, stateBuffer, null, mask, packColor(r, g, b, a), light, overlay, false);
         if (slow.count != fast.count) {
             YesSteveModel.LOGGER.warn("[YSM] fast skin verify: vertex count differs (slow path {} vs fast path {}), mask={}", slow.count, fast.count, mask);
             return 1.0f;

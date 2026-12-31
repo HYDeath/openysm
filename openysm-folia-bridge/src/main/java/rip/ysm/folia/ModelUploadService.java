@@ -1,5 +1,7 @@
 package rip.ysm.folia;
 
+import com.elfmcys.yesstevemodel.resource.ModelLimits;
+import com.elfmcys.yesstevemodel.resource.ModelLimits.Limits;
 import com.elfmcys.yesstevemodel.resource.pojo.RawYsmModel;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -10,6 +12,8 @@ import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
+import rip.ysm.library.ModelFiles;
+import rip.ysm.security.YsmCrypt;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -19,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
@@ -29,10 +34,14 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 /**
@@ -45,7 +54,8 @@ import java.util.stream.Stream;
  * approves (file moves to {@code custom/<game>/} or {@code auth/<player>/}) or rejects (file is
  * deleted). Either way the bridge reloads; clients only download caches they do not have yet.</p>
  *
- * <p>All state changes run on one IO thread, so handlers never race each other.</p>
+ * <p>All state changes run on one IO thread, so handlers never race each other. Only reading an uploaded file, which may take
+ * long, happens on a thread of its own.</p>
  */
 final class ModelUploadService {
     static final int C2S_UPLOAD_START = 70;
@@ -58,7 +68,7 @@ final class ModelUploadService {
 
     static final String PENDING_FOLDER = "待审核";
     static final String OTHER_CATEGORY = "其他";
-    static final Path MODEL_ROOT = Path.of("config", "yes_steve_model");
+    static final Path MODEL_ROOT = OpenYSMFoliaBridgePlugin.ysmRoot;
     static final Path REVIEW_DIR = MODEL_ROOT.resolve("review");
     static final Path PENDING_DIR = REVIEW_DIR.resolve(PENDING_FOLDER);
     static final Path CUSTOM_DIR = MODEL_ROOT.resolve("custom");
@@ -95,7 +105,16 @@ final class ModelUploadService {
     private static final int KIND_UPLOAD_ACK = 3;
 
     private static final long SESSION_IDLE_MILLIS = 60_000L;
+    /** On average, after the first minute: who is slower keeps the place of others, and could do so for good with one byte a minute. */
+    private static final long MIN_BYTES_PER_SECOND = 8L * 1024L;
     private static final int MAX_NAME_LENGTH = 40;
+    /** The uploader of a model that is in no entry of uploads.json. */
+    private static final String NOBODY = new UUID(0L, 0L).toString();
+    /** What one player may have waiting for the IO thread: more than the client keeps unconfirmed. */
+    private static final int MAX_WAITING_PACKETS = 160;
+    /** Uploads one player may send in a row, and how many seconds until there is one more. */
+    private static final int UPLOADS_IN_A_ROW = 10;
+    private static final double SECONDS_PER_UPLOAD = 10.0d;
 
     private final OpenYSMFoliaBridgePlugin plugin;
     private final Gson gson = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
@@ -110,14 +129,25 @@ final class ModelUploadService {
         thread.setDaemon(true);
         return thread;
     });
+    private final ExecutorService checks = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "OpenYSM-Upload-Check");
+        thread.setDaemon(true);
+        return thread;
+    });
+    /** Players whose file is being read. Only touched on the IO thread. */
+    private final Map<UUID, UploadSession> checking = new java.util.HashMap<>();
+    private final Map<UUID, AtomicInteger> waitingPackets = new ConcurrentHashMap<>();
+    private final Map<UUID, TokenBucket> uploadPace = new ConcurrentHashMap<>();
 
-    private boolean enabled;
-    private int maxBytes;
-    private int maxPendingPerPlayer;
-    private int maxPrivatePerPlayer;
-    private int maxConcurrent;
-    private int chunkSize;
-    private int chunksPerTick;
+    private volatile boolean enabled;
+    private volatile int maxBytes;
+    private volatile int maxPendingPerPlayer;
+    private volatile int maxPendingTotal;
+    private volatile int maxPrivatePerPlayer;
+    private volatile int maxConcurrent;
+    private volatile int chunkSize;
+    private volatile int chunksPerTick;
+    private volatile Limits fileLimits = Limits.upload(64L << 20, 30);
 
     ModelUploadService(OpenYSMFoliaBridgePlugin plugin) {
         this.plugin = plugin;
@@ -127,21 +157,26 @@ final class ModelUploadService {
 
     void reloadConfig(FileConfiguration config) {
         enabled = config.getBoolean("allow-upload", false);
-        maxBytes = clamp(config.getInt("upload.max-bytes", 16 * 1024 * 1024), 1024, 64 * 1024 * 1024);
-        maxPendingPerPlayer = clamp(config.getInt("upload.max-pending-per-player", 3), 1, 100);
-        maxPrivatePerPlayer = clamp(config.getInt("upload.max-private-per-player", 5), 0, 1000);
-        maxConcurrent = clamp(config.getInt("upload.max-concurrent", 3), 1, 32);
+        maxBytes = plugin.number("upload.max-bytes", 16 << 20, 1024, 64 << 20);
+        maxPendingPerPlayer = plugin.number("upload.max-pending-per-player", 3, 1, 100);
+        maxPendingTotal = plugin.number("upload.max-pending-total", 200, 1, 10_000);
+        maxPrivatePerPlayer = plugin.number("upload.max-private-per-player", 5, 0, 1000);
+        maxConcurrent = plugin.number("upload.max-concurrent", 3, 1, 32);
         // Serverbound plugin messages are capped at 32767 bytes; leave room for the packet header.
-        chunkSize = clamp(config.getInt("upload.chunk-size", 30000), 1024, 32000);
-        chunksPerTick = clamp(config.getInt("upload.chunks-per-tick", 2), 1, 16);
+        chunkSize = plugin.number("upload.chunk-size", 30000, 1024, 32000);
+        chunksPerTick = plugin.number("upload.chunks-per-tick", 2, 1, 16);
+        fileLimits = Limits.upload(plugin.number("upload.max-unpacked-bytes", 64 << 20, 1 << 20, 256 << 20),
+                plugin.number("upload.max-check-seconds", 30, 1, 300));
     }
 
     void start() {
+        io.execute(this::clearIncoming);
         io.execute(this::load);
         Bukkit.getGlobalRegionScheduler().runAtFixedRate(plugin, task -> io.execute(this::expireIdleSessions), 200L, 200L);
     }
 
     void shutdown() {
+        checks.shutdownNow();
         io.shutdown();
         sessions.clear();
     }
@@ -156,10 +191,8 @@ final class ModelUploadService {
 
     void onJoin(Player player) {
         io.execute(() -> {
-            List<String> mine = notices.remove(player.getUniqueId().toString());
-            if (mine != null) {
-                save();
-            }
+            List<String> waiting = notices.get(player.getUniqueId().toString());
+            List<String> mine = waiting == null ? null : List.copyOf(waiting);
             int pending = submissions.size();
             player.getScheduler().runDelayed(plugin, task -> {
                 if (!player.isOnline()) {
@@ -169,6 +202,7 @@ final class ModelUploadService {
                     for (String line : mine) {
                         player.sendMessage(Component.text("[模型上传] ", NamedTextColor.GOLD).append(Component.text(line, NamedTextColor.WHITE)));
                     }
+                    io.execute(() -> forgetNotices(player.getUniqueId().toString(), mine));
                 }
                 if (pending > 0 && isReviewer(player)) {
                     player.sendMessage(Component.text("[模型审核] 当前有 " + pending + " 个模型待审核。打开模型界面，点「审核」查看。", NamedTextColor.GOLD));
@@ -177,15 +211,53 @@ final class ModelUploadService {
         });
     }
 
+    /** These were shown. One that came in the meantime stays. */
+    private void forgetNotices(String uuid, List<String> shown) {
+        List<String> waiting = notices.get(uuid);
+        if (waiting == null) {
+            return;
+        }
+        shown.forEach(waiting::remove);
+        if (waiting.isEmpty()) {
+            notices.remove(uuid);
+        }
+        save();
+    }
+
     void onQuit(Player player) {
         sessions.remove(player.getUniqueId());
         reviewAwareClients.remove(player.getUniqueId());
+        waitingPackets.remove(player.getUniqueId());
+    }
+
+    /** What was being read when the server stopped; the player was never told that it is there. */
+    private void clearIncoming() {
+        if (!Files.isDirectory(TEMP_DIR)) {
+            return;
+        }
+        try (Stream<Path> files = Files.list(TEMP_DIR)) {
+            for (Path file : (Iterable<Path>) files.filter(Files::isRegularFile)::iterator) {
+                Files.deleteIfExists(file);
+            }
+        } catch (IOException | java.io.UncheckedIOException e) {
+            plugin.getLogger().warning("Could not clear " + TEMP_DIR + ": " + e.getMessage());
+        }
     }
 
     // ------------------------------------------------------------------ packets
 
-    void handlePacket(Player player, int packetId, byte[] inner) {
+    /** False: refused, because too much of this player is waiting already. */
+    boolean handlePacket(Player player, int packetId, byte[] inner) {
+        if (packetId == C2S_UPLOAD_CHUNK && !sessions.containsKey(player.getUniqueId())) {
+            return true; // nobody asked for it; it is not even kept
+        }
+        AtomicInteger waiting = waitingPackets.computeIfAbsent(player.getUniqueId(), id -> new AtomicInteger());
+        if (waiting.incrementAndGet() > MAX_WAITING_PACKETS) {
+            waiting.decrementAndGet();
+            return false;
+        }
         io.execute(() -> {
+            waiting.decrementAndGet();
             try {
                 switch (packetId) {
                     case C2S_UPLOAD_START -> onUploadStart(player, inner);
@@ -199,6 +271,7 @@ final class ModelUploadService {
                 plugin.getLogger().warning("Model upload packet " + packetId + " from " + player.getName() + " failed: " + e);
             }
         });
+        return true;
     }
 
     private void onUploadStart(Player player, byte[] inner) {
@@ -260,8 +333,16 @@ final class ModelUploadService {
             return;
         }
         sessions.remove(player.getUniqueId());
-        if (sessions.size() >= maxConcurrent) {
+        if (submissions.size() + checking.size() + sessions.size() >= maxPendingTotal) {
+            sendStart(player, 0L, START_QUOTA, "服务器上等待审核的模型已满（" + maxPendingTotal + " 个），请等管理员处理一些后再上传");
+            return;
+        }
+        if (checking.containsKey(player.getUniqueId()) || sessions.size() + checking.size() >= maxConcurrent) {
             sendStart(player, 0L, START_BUSY, "");
+            return;
+        }
+        if (!uploadPace.computeIfAbsent(player.getUniqueId(), id -> new TokenBucket(1.0d / SECONDS_PER_UPLOAD, UPLOADS_IN_A_ROW)).tryAcquire(1.0d)) {
+            sendStart(player, 0L, START_BUSY, "上传太频繁，请稍后再试");
             return;
         }
         UploadSession session = new UploadSession(random.nextLong() & Long.MAX_VALUE, name, totalBytes, sha256.toLowerCase(),
@@ -279,7 +360,7 @@ final class ModelUploadService {
         if (session == null || session.uploadId != uploadId) {
             return;
         }
-        if (length < 0 || length > inner.length - offset[0] || chunkOffset != session.received
+        if (length <= 0 || length > inner.length - offset[0] || chunkOffset != session.received
                 || chunkOffset + length > session.total) {
             sessions.remove(player.getUniqueId());
             sendResult(player, uploadId, RESULT_INCOMPLETE, "", "分片顺序错误，请重新上传");
@@ -318,63 +399,111 @@ final class ModelUploadService {
             sendResult(player, uploadId, RESULT_PARSE_FAILED, "", "只接受 .ysm 格式");
             return;
         }
-        String id = newSubmissionId();
-        Path temp = TEMP_DIR.resolve(id + ".tmp");
+        checking.put(player.getUniqueId(), session);
+        checks.execute(() -> check(player, session));
+    }
+
+    /** Reads the file and makes what clients would download, both with the limits for strangers. On the check thread. */
+    private void check(Player player, UploadSession session) {
+        Path temp = TEMP_DIR.resolve(session.uploadId + ".ysm");
+        RawYsmModel model = null;
+        String refused = null;
+        IOException notStored = null;
         try {
             Files.createDirectories(TEMP_DIR);
-            Files.createDirectories(PENDING_DIR);
             Files.write(temp, session.data);
-            RawYsmModel raw;
-            try {
-                raw = plugin.readModel(temp);
-            } catch (Exception e) {
-                raw = null;
-            }
-            if (raw == null || raw.properties == null || raw.properties.sha256 == null || raw.properties.sha256.isEmpty()) {
-                Files.deleteIfExists(temp);
-                sendResult(player, uploadId, RESULT_PARSE_FAILED, "", "无法解析该模型");
-                return;
-            }
-            String existing = plugin.findModelIdBySha(raw.properties.sha256);
-            if (existing != null) {
-                Files.deleteIfExists(temp);
-                sendResult(player, uploadId, RESULT_REJECTED, "", "服务器已有相同的模型：" + existing);
-                return;
-            }
-            String fileName = uniqueFileName(PENDING_DIR, session.name + "_" + id.substring(id.length() - 4));
-            Files.move(temp, PENDING_DIR.resolve(fileName), StandardCopyOption.REPLACE_EXISTING);
-            Submission submission = new Submission();
-            submission.id = id;
-            submission.file = fileName;
-            submission.name = session.name;
-            submission.uploaderUuid = player.getUniqueId().toString();
-            submission.uploaderName = player.getName();
-            submission.isPrivate = session.isPrivate;
-            submission.game = session.game;
-            submission.character = session.character;
-            submission.size = session.data.length;
-            submission.submittedAt = System.currentTimeMillis();
-            submissions.put(id, submission);
-            save();
-            plugin.getLogger().info("Model upload " + id + " from " + player.getName() + ": " + fileName
-                    + (submission.isPrivate ? " (private)" : " (" + submission.game + " / " + submission.character + ")"));
-            sendResult(player, uploadId, RESULT_OK, submission.pendingModelId(), "已提交，等待管理员审核");
-            notifyReviewers(Component.text("[模型审核] " + player.getName() + " 提交了"
-                    + (submission.isPrivate ? "私人模型 " : "公开模型 ") + submission.name
-                    + (submission.isPrivate ? "" : "（" + submission.game + " · " + submission.character + "）")
-                    + "。打开模型界面，点「审核」查看。", NamedTextColor.GOLD));
-            plugin.queueModelReload(() -> {
-                plugin.resyncPlayers(ModelUploadService::isReviewer);
-                pushInfoToReviewers();
-            });
         } catch (IOException e) {
-            plugin.getLogger().warning("Failed to store uploaded model from " + player.getName() + ": " + e.getMessage());
-            try {
-                Files.deleteIfExists(temp);
-            } catch (IOException ignored) {
-            }
-            sendResult(player, uploadId, RESULT_STORAGE, "", "");
+            notStored = e;
         }
+        if (notStored == null) {
+            try {
+                model = ModelFiles.tryOut(temp, plugin.serverKey(), fileLimits.from(player.getUniqueId()));
+            } catch (Throwable e) { // whatever is in the file, the player gets an answer and the thread goes on
+                refused = ModelLimits.reason(e);
+            }
+        }
+        RawYsmModel read = model;
+        String reason = refused;
+        IOException storage = notStored;
+        try {
+            io.execute(() -> {
+                checking.remove(player.getUniqueId());
+                try {
+                    if (storage != null) {
+                        throw storage;
+                    }
+                    if (reason != null) {
+                        plugin.getLogger().warning("Refused the model " + session.name + " from " + player.getName() + ": " + reason);
+                        sendCheckResult(player, session, RESULT_PARSE_FAILED, "", "无法使用该模型：" + cleanText(reason, 200));
+                        return;
+                    }
+                    accept(player, session, read, temp);
+                } catch (Exception e) {
+                    plugin.getLogger().warning("Failed to store uploaded model from " + player.getName() + ": " + e);
+                    sendCheckResult(player, session, RESULT_STORAGE, "", "");
+                } finally {
+                    delete(temp);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            delete(temp); // the server stops
+        }
+    }
+
+    private void delete(Path temp) {
+        try {
+            Files.deleteIfExists(temp);
+        } catch (IOException e) {
+            plugin.getLogger().warning("Could not delete " + temp + ": " + e.getMessage());
+        }
+    }
+
+    private void accept(Player player, UploadSession session, RawYsmModel raw, Path temp) throws IOException {
+        String id = newSubmissionId();
+        ModelSimilarityIndex.Fingerprint uploaded = ModelSimilarityIndex.of("", ModelLibrary.Kind.PENDING, raw,
+                session.name, session.data.length, 0L);
+        List<ModelSimilarityIndex.Match> matches = plugin.similarityIndex().find(uploaded);
+        String duplicate = duplicateMessage(player, matches, raw.properties.sha256);
+        if (duplicate != null) {
+            sendCheckResult(player, session, RESULT_REJECTED, "", duplicate);
+            return;
+        }
+        String similarNote = similarNote(player, matches, false);
+        String noteForPlayer = similarNote(player, matches, true);
+        String fileName = uniqueFileName(PENDING_DIR, session.name + "_" + id.substring(id.length() - 4));
+        Files.createDirectories(PENDING_DIR);
+        Files.move(temp, PENDING_DIR.resolve(fileName), StandardCopyOption.REPLACE_EXISTING);
+        Submission submission = new Submission();
+        submission.id = id;
+        submission.file = fileName;
+        submission.name = session.name;
+        submission.uploaderUuid = player.getUniqueId().toString();
+        submission.uploaderName = player.getName();
+        submission.isPrivate = session.isPrivate;
+        submission.game = session.game;
+        submission.character = session.character;
+        submission.size = session.data.length;
+        submission.submittedAt = System.currentTimeMillis();
+        submission.similarNote = similarNote;
+        submissions.put(id, submission);
+        save();
+        plugin.getLogger().info("Model upload " + id + " from " + player.getName() + ": " + fileName
+                + (submission.isPrivate ? " (private)" : " (" + submission.game + " / " + submission.character + ")"));
+        sendCheckResult(player, session, RESULT_OK, submission.pendingModelId(), noteForPlayer == null
+                ? "已提交，等待管理员审核"
+                : "已提交，等待管理员审核。注意：" + noteForPlayer + "，管理员会核对是重复还是新版本");
+        notifyReviewers(Component.text("[模型审核] " + player.getName() + " 提交了"
+                + (submission.isPrivate ? "私人模型 " : "公开模型 ") + submission.name
+                + (submission.isPrivate ? "" : "（" + submission.game + " · " + submission.character + "）")
+                + "。打开模型界面，点「审核」查看。", NamedTextColor.GOLD));
+        if (similarNote != null) {
+            notifyReviewers(Component.text("[模型审核] ⚠ " + submission.name + "：" + similarNote
+                    + "。通过前请确认不是重复，或是否要替换旧版本。", NamedTextColor.YELLOW));
+        }
+        plugin.queueModelReload(() -> {
+            plugin.resyncPlayers(ModelUploadService::isReviewer);
+            pushInfoToReviewers();
+        });
     }
 
     private void onReviewPacket(Player player, byte[] inner) {
@@ -431,9 +560,9 @@ final class ModelUploadService {
         String game = gameOverride.isBlank() ? s.game : resolveCategory(gameOverride);
         String character = characterOverride.isBlank() ? s.character : cleanText(characterOverride, MAX_NAME_LENGTH);
         Path base = s.isPrivate ? AUTH_DIR : CUSTOM_DIR;
-        String folder = s.isPrivate ? s.uploaderName : game;
+        String folder = s.isPrivate ? s.uploaderUuid : game; // a name can go to somebody else
         if (folder.isEmpty() || folder.equals(PENDING_FOLDER)) {
-            return "请选择分类";
+            return "请选择分类" + (s.maybePrivate() ? "。⚠ " + s.warning() : "");
         }
         try {
             Path dir = base.resolve(folder).normalize();
@@ -441,12 +570,16 @@ final class ModelUploadService {
                 return "分类名不合法";
             }
             Files.createDirectories(dir);
+            if (s.isPrivate) {
+                nameFolder(dir, s.uploaderName);
+            }
             String fileName = uniqueFileName(dir, s.name);
             Path target = dir.resolve(fileName);
             Files.move(source, target);
             submissions.remove(id);
             String newModelId = folder + "/" + fileName;
-            String where = s.isPrivate ? "你的私人文件夹「" + folder + "」" : "「" + game + "」分类";
+            remember(s, reviewer, newModelId, game, character);
+            String where = s.isPrivate ? "你的私人文件夹" : "「" + game + "」分类";
             notifyPlayer(s.uploaderUuid, "你的模型 " + s.name + " 已通过审核，已放入" + where + "。");
             save();
             plugin.getLogger().info("Model upload " + id + " approved by " + reviewer + " -> " + (s.isPrivate ? "auth/" : "custom/") + newModelId
@@ -454,8 +587,7 @@ final class ModelUploadService {
             String oldModelId = s.pendingModelId();
             String uploader = s.uploaderUuid;
             boolean isPrivate = s.isPrivate;
-            plugin.queueModelReload(() -> {
-                plugin.renameWornModel(oldModelId, newModelId);
+            plugin.queueModelReload(oldModelId, newModelId, () -> {
                 if (isPrivate) {
                     plugin.resyncPlayers(p -> isReviewer(p) || p.getUniqueId().toString().equals(uploader));
                 } else {
@@ -463,10 +595,44 @@ final class ModelUploadService {
                 }
                 pushInfoToReviewers();
             });
-            return "已通过：" + s.name + " → " + (s.isPrivate ? "auth/" : "custom/") + newModelId;
+            return "已通过：" + s.name + " → " + (s.isPrivate ? "auth/" : "custom/") + newModelId
+                    + (s.maybePrivate() ? "。⚠ " + s.warning().replace("通过后", "现在") : "");
         } catch (IOException e) {
             plugin.getLogger().warning("Failed to approve model upload " + id + ": " + e.getMessage());
             return "移动文件失败：" + e.getMessage();
+        }
+    }
+
+    /** One line for each approved model: whose it is, and the game and the character as the reviewer left them. */
+    private void remember(Submission s, String reviewer, String modelId, String game, String character) {
+        Map<String, Object> line = new LinkedHashMap<>();
+        line.put("time", java.time.OffsetDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString());
+        line.put("id", s.id);
+        line.put("model", (s.isPrivate ? "auth/" : "custom/") + modelId);
+        line.put("name", s.name);
+        line.put("game", nullToEmpty(game));
+        line.put("character", nullToEmpty(character));
+        line.put("uploader", s.uploaderName);
+        line.put("uploaderUuid", s.uploaderUuid);
+        line.put("reviewer", reviewer);
+        Path file = storePath().resolveSibling("approved-models.jsonl");
+        try {
+            Files.writeString(file, new GsonBuilder().disableHtmlEscaping().create().toJson(line) + "\n", StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException e) {
+            plugin.getLogger().warning("Could not write " + file + ": " + e.getMessage());
+        }
+    }
+
+    /** What the model screen shows instead of the UUID. A file that is there already stays. */
+    private void nameFolder(Path dir, String playerName) {
+        Path file = dir.resolve("ysm-pack.json");
+        try {
+            if (!Files.exists(file)) {
+                Files.writeString(file, gson.toJson(Map.of("name", playerName + " 的私人模型")), StandardCharsets.UTF_8);
+            }
+        } catch (IOException e) {
+            plugin.getLogger().warning("Could not write " + file + ": " + e.getMessage());
         }
     }
 
@@ -496,19 +662,19 @@ final class ModelUploadService {
     }
 
     /** Moves an approved model (file or folder model) under custom/ to another game folder. */
-    private String move(String modelId, String newGame) {
+    private String move(String reviewer, String modelId, String newGame) {
         String game = resolveCategory(newGame);
         if (game.isEmpty() || game.equals(PENDING_FOLDER)) {
             return "分类名不合法";
         }
         Path base = CUSTOM_DIR.normalize();
-        Path source = CUSTOM_DIR.resolve(modelId).normalize();
-        if (!source.startsWith(base) || source.equals(base) || !Files.exists(source)) {
-            return "在 custom/ 下找不到模型 " + modelId;
+        Path source = publicModel(modelId);
+        if (source == null) {
+            return "在 custom/ 下找不到模型 " + modelId + "（要写完整的模型 ID，不能是文件夹）";
         }
         try {
             Path dir = CUSTOM_DIR.resolve(game).normalize();
-            if (!dir.startsWith(base)) {
+            if (!dir.startsWith(base) || dir.startsWith(source)) {
                 return "分类名不合法";
             }
             Files.createDirectories(dir);
@@ -518,13 +684,23 @@ final class ModelUploadService {
             }
             Files.move(source, target);
             String newModelId = base.relativize(target).toString().replace('\\', '/');
-            plugin.queueModelReload(() -> {
-                plugin.renameWornModel(modelId, newModelId);
-                plugin.resyncPlayers(p -> true);
-            });
+            plugin.getLogger().info("Model custom/" + modelId + " moved by " + reviewer + " -> custom/" + newModelId);
+            plugin.queueModelReload(modelId, newModelId, () -> plugin.resyncPlayers(p -> true));
             return "已移动：" + modelId + " → " + newModelId;
         } catch (IOException e) {
             return "移动失败：" + e.getMessage();
+        }
+    }
+
+    /** Its file or folder below custom/. Null: that is no model, or it is somewhere else. */
+    private static Path publicModel(String modelId) {
+        try {
+            Path path = CUSTOM_DIR.resolve(modelId).normalize();
+            boolean model = Files.isRegularFile(path) ? path.getFileName().toString().endsWith(".ysm") : Files.isRegularFile(path.resolve("ysm.json"));
+            boolean exact = CUSTOM_DIR.normalize().relativize(path).toString().replace('\\', '/').equals(modelId); // "a/../b" would not be found again
+            return model && exact && path.startsWith(CUSTOM_DIR.normalize()) && !path.equals(CUSTOM_DIR.normalize()) ? path : null;
+        } catch (IllegalArgumentException e) { // no path at all, or one from "/" on
+            return null;
         }
     }
 
@@ -542,10 +718,10 @@ final class ModelUploadService {
             String reply;
             switch (sub) {
                 case "approve", "通过" -> reply = args.length >= 3
-                        ? approve(reviewer, args[2], args.length >= 4 ? args[3] : "", "")
+                        ? approve(reviewer, args[2], words(args, 3, args.length), "")
                         : "用法：/openysm review approve <编号> [游戏分类]";
                 case "reject", "拒绝" -> reply = args.length >= 3
-                        ? reject(reviewer, args[2], args.length >= 4 ? String.join(" ", List.of(args).subList(3, args.length)) : "")
+                        ? reject(reviewer, args[2], words(args, 3, args.length))
                         : "用法：/openysm review reject <编号> [原因]";
                 default -> {
                     StringBuilder sb = new StringBuilder();
@@ -555,6 +731,12 @@ final class ModelUploadService {
                         sb.append("\n- ").append(s.id).append("  ").append(s.name).append("  by ").append(s.uploaderName)
                                 .append(s.isPrivate ? "  [私人]" : "  [" + s.game + " · " + s.character + "]")
                                 .append("  ").append(formatBytes(s.size));
+                        if (s.maybePrivate()) {
+                            sb.append("\n    ⚠ ").append(s.warning());
+                        }
+                        if (s.similarNote != null) {
+                            sb.append("\n    ⚠ ").append(cleanText(s.similarNote, 400));
+                        }
                     }
                     reply = sb.toString();
                 }
@@ -564,6 +746,10 @@ final class ModelUploadService {
         });
     }
 
+    private static String words(String[] args, int from, int to) {
+        return String.join(" ", List.of(args).subList(Math.min(from, to), to));
+    }
+
     /** /openysm move <modelId> <game> */
     void handleMoveCommand(CommandSender sender, String[] args) {
         if (args.length < 3) {
@@ -571,12 +757,91 @@ final class ModelUploadService {
             return;
         }
         io.execute(() -> {
-            String reply = move(args[1], args[2]);
+            // Both names may have blanks in them: the model is the longest beginning that is one.
+            int end = args.length - 1;
+            while (end > 2 && publicModel(words(args, 1, end)) == null) {
+                end--;
+            }
+            String reply = move(sender.getName(), words(args, 1, end), words(args, end, args.length));
             runFor(sender, () -> sender.sendMessage(reply));
         });
     }
 
     // ------------------------------------------------------------------ outgoing packets
+
+    /**
+     * Why this upload is refused as a copy of a model the server already has, or null. The reply says where to
+     * find the existing model in the model screen, never a server path, and never names another player's
+     * private model.
+     */
+    private String duplicateMessage(Player player, List<ModelSimilarityIndex.Match> matches, String contentSha) {
+        for (ModelSimilarityIndex.Match match : matches) {
+            if (match.reason() != ModelSimilarityIndex.Reason.IDENTICAL) {
+                break;
+            }
+            ModelSimilarityIndex.Fingerprint model = match.model();
+            switch (model.source()) {
+                case PUBLIC -> {
+                    return "服务器已有完全相同的模型，在模型界面 " + plugin.uiLocation(model) + "，可以直接使用";
+                }
+                case PENDING -> {
+                    return "相同的模型已有人提交，正在等待审核";
+                }
+                case PRIVATE -> {
+                    return ownsPrivateModel(player, model.modelId())
+                            ? "这是你已有的私人模型「" + model.displayName() + "」"
+                            : "服务器已有相同的模型（其他玩家的私人模型），如需公开请联系管理员";
+                }
+            }
+        }
+        // The index is built in the background; until it is ready, the cache index still catches exact copies.
+        if (plugin.findModelIdBySha(contentSha) != null) {
+            return "服务器已有完全相同的模型";
+        }
+        return null;
+    }
+
+    /**
+     * A short description of public or pending models that look like another version of the upload, or null.
+     *
+     * @param forPlayer the player reads it: somebody else's private model that waits for the review is not in it
+     */
+    private String similarNote(Player player, List<ModelSimilarityIndex.Match> matches, boolean forPlayer) {
+        List<String> parts = new ArrayList<>();
+        for (ModelSimilarityIndex.Match match : matches) {
+            ModelSimilarityIndex.Fingerprint model = match.model();
+            String where = switch (model.source()) {
+                case PUBLIC -> "模型界面 " + plugin.uiLocation(model);
+                case PENDING -> forPlayer && isPrivateOfOthers(player, model.modelId()) ? null : "待审核的「" + model.displayName() + "」";
+                case PRIVATE -> ownsPrivateModel(player, model.modelId()) ? "你的私人模型「" + model.displayName() + "」" : null;
+            };
+            if (where != null) {
+                parts.add(where + "（" + match.reason().text + "）");
+            }
+            if (parts.size() == 3) {
+                break;
+            }
+        }
+        return parts.isEmpty() ? null : "已有相似模型：" + String.join("；", parts);
+    }
+
+    private boolean isPrivateOfOthers(Player player, String pendingModelId) {
+        for (Submission s : submissions.values()) {
+            if (s.pendingModelId().equals(pendingModelId)) {
+                return (s.isPrivate || s.maybePrivate()) && !s.uploaderUuid.equals(player.getUniqueId().toString());
+            }
+        }
+        return true; // not known whose it is
+    }
+
+    private static boolean ownsPrivateModel(Player player, String modelId) {
+        int slash = modelId.indexOf('/');
+        if (slash <= 0) {
+            return false;
+        }
+        String folder = modelId.substring(0, slash);
+        return folder.equalsIgnoreCase(player.getName()) || folder.equalsIgnoreCase(player.getUniqueId().toString());
+    }
 
     private void sendStart(Player player, long uploadId, int status, String message) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -588,6 +853,17 @@ final class ModelUploadService {
         OpenYSMFoliaBridgePlugin.writeVarInt(out, chunksPerTick);
         OpenYSMFoliaBridgePlugin.writeUtf(out, message);
         plugin.sendInner(player, out.toByteArray());
+    }
+
+    /** The end of the check, which may take half a minute: who left meanwhile is told at the next join. */
+    private void sendCheckResult(Player player, UploadSession session, int status, String modelId, String message) {
+        if (player.equals(Bukkit.getPlayer(player.getUniqueId()))) { // not who joined again meanwhile
+            sendResult(player, session.uploadId, status, modelId, message);
+            return;
+        }
+        notifyPlayer(player.getUniqueId().toString(), "你上传的模型 " + session.name + "："
+                + (message.isEmpty() ? "服务器保存失败，请重新上传" : message) + "。");
+        save();
     }
 
     private void sendResult(Player player, long uploadId, int status, String modelId, String message) {
@@ -633,8 +909,11 @@ final class ModelUploadService {
         for (Submission s : list) {
             OpenYSMFoliaBridgePlugin.writeUtf(out, s.id);
             OpenYSMFoliaBridgePlugin.writeUtf(out, s.pendingModelId());
-            OpenYSMFoliaBridgePlugin.writeUtf(out, s.name);
-            OpenYSMFoliaBridgePlugin.writeUtf(out, s.uploaderName);
+            // The warning goes on the name, which the review panel only displays; the character is copied into the
+            // editable approval form and must stay what the player typed.
+            // A narrow page cuts the end off, so this one stands in front.
+            OpenYSMFoliaBridgePlugin.writeUtf(out, (s.maybePrivate() ? "⚠ 可能是私人模型：" : "") + s.name + (s.similarNote == null ? "" : " ⚠ 疑似重复"));
+            OpenYSMFoliaBridgePlugin.writeUtf(out, s.maybePrivate() ? (s.uploaderUuid.equals(NOBODY) ? "" : s.uploaderName + "，") + s.warning() : s.uploaderName);
             out.write(s.isPrivate ? 1 : 0);
             OpenYSMFoliaBridgePlugin.writeUtf(out, nullToEmpty(s.game));
             OpenYSMFoliaBridgePlugin.writeUtf(out, nullToEmpty(s.character));
@@ -673,6 +952,9 @@ final class ModelUploadService {
 
     /** Tells the uploader now if online, otherwise on next join. */
     private void notifyPlayer(String uuid, String message) {
+        if (uuid.equals(NOBODY)) {
+            return;
+        }
         Player online = Bukkit.getPlayer(UUID.fromString(uuid));
         if (online != null && online.isOnline()) {
             online.getScheduler().run(plugin, task -> online.sendMessage(
@@ -736,7 +1018,9 @@ final class ModelUploadService {
     private void expireIdleSessions() {
         long now = System.currentTimeMillis();
         sessions.entrySet().removeIf(entry -> {
-            if (now - entry.getValue().lastActivity < SESSION_IDLE_MILLIS) {
+            UploadSession session = entry.getValue();
+            boolean tooSlow = now - session.begun - SESSION_IDLE_MILLIS > session.received * 1_000L / MIN_BYTES_PER_SECOND;
+            if (now - session.lastActivity < SESSION_IDLE_MILLIS && !tooSlow) {
                 return false;
             }
             Player player = Bukkit.getPlayer(entry.getKey());
@@ -792,7 +1076,7 @@ final class ModelUploadService {
         if (value == null) {
             return "";
         }
-        String stripped = value.strip();
+        String stripped = value.length() > 1024 ? value.substring(0, 1024).strip() : value.strip();
         if (stripped.toLowerCase().endsWith(".ysm")) {
             stripped = stripped.substring(0, stripped.length() - 4);
         }
@@ -804,10 +1088,11 @@ final class ModelUploadService {
                 sb.append('_');
             }
         });
-        String result = sb.toString();
-        while (result.startsWith("_") || result.startsWith("-")) {
-            result = result.substring(1);
+        int start = 0;
+        while (start < sb.length() && (sb.charAt(start) == '_' || sb.charAt(start) == '-')) {
+            start++;
         }
+        String result = sb.substring(start);
         if (result.codePointCount(0, result.length()) > MAX_NAME_LENGTH) {
             result = result.substring(0, result.offsetByCodePoints(0, MAX_NAME_LENGTH));
         }
@@ -850,10 +1135,6 @@ final class ModelUploadService {
         return String.format("%.2f MB", bytes / (1024.0 * 1024.0));
     }
 
-    private static int clamp(int value, int min, int max) {
-        return Math.max(min, Math.min(max, value));
-    }
-
     private static String nullToEmpty(String value) {
         return value == null ? "" : value;
     }
@@ -866,9 +1147,13 @@ final class ModelUploadService {
 
     private void load() {
         Path path = storePath();
-        if (!Files.isRegularFile(path)) {
-            return;
+        if (Files.isRegularFile(path)) {
+            readStore(path);
         }
+        adoptFiles();
+    }
+
+    private void readStore(Path path) {
         try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
             Store store = gson.fromJson(reader, new TypeToken<Store>() { }.getType());
             if (store == null) {
@@ -876,8 +1161,9 @@ final class ModelUploadService {
             }
             if (store.submissions != null) {
                 for (Submission s : store.submissions) {
-                    if (s != null && s.id != null && s.file != null && Files.isRegularFile(PENDING_DIR.resolve(s.file))) {
-                        submissions.put(s.id, s);
+                    if (s != null && s.id != null && s.file != null && Files.isRegularFile(PENDING_DIR.resolve(s.file))
+                            && s.file.equals(PENDING_DIR.resolve(s.file).getFileName().toString())) {
+                        submissions.put(s.id, s.mended());
                     }
                 }
             }
@@ -887,6 +1173,55 @@ final class ModelUploadService {
             plugin.getLogger().info("Loaded " + submissions.size() + " pending model uploads");
         } catch (Exception e) {
             plugin.getLogger().warning("Failed to read " + path + ": " + e.getMessage());
+            try {
+                plugin.getLogger().warning("It is kept as " + rip.ysm.library.DamagedFile.keep(path).getFileName());
+            } catch (IOException notKept) {
+                putAside(path, notKept);
+            }
+        }
+    }
+
+    /** It cannot even be read, for example because it belongs to somebody else. The next saving would replace it, and nobody could look into it any more. */
+    private void putAside(Path path, IOException notKept) {
+        Path aside = path.resolveSibling("uploads.json.unreadable-" + new SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date()));
+        try {
+            Files.move(path, aside);
+            plugin.getLogger().warning("It could not be copied (" + notKept + ") and is now " + aside.getFileName()
+                    + ". To have the list back, stop the server, make the file readable and give it its old name");
+        } catch (IOException e) {
+            plugin.getLogger().warning("It could not be copied (" + notKept + ") nor put aside: " + e);
+        }
+    }
+
+    /** Files that wait but are in no entry, because uploads.json was damaged or edited: without one, nobody could approve or reject them. */
+    private void adoptFiles() {
+        if (!Files.isDirectory(PENDING_DIR)) {
+            return;
+        }
+        Set<String> known = new HashSet<>();
+        submissions.values().forEach(s -> known.add(s.file));
+        List<String> found = new ArrayList<>();
+        try (Stream<Path> files = Files.list(PENDING_DIR)) {
+            for (Path file : files.sorted().toList()) {
+                String name = file.getFileName().toString();
+                if (!name.endsWith(".ysm") || !Files.isRegularFile(file) || known.contains(name)) {
+                    continue;
+                }
+                Submission s = new Submission();
+                s.id = newSubmissionId();
+                s.file = name;
+                s.size = Files.size(file);
+                s.submittedAt = Files.getLastModifiedTime(file).toMillis();
+                submissions.put(s.id, s.mended());
+                found.add(name);
+            }
+        } catch (IOException e) {
+            plugin.getLogger().warning("Could not look through " + PENDING_DIR + ": " + e.getMessage());
+        }
+        if (!found.isEmpty()) {
+            plugin.getLogger().warning(found.size() + " waiting model(s) were in no entry of uploads.json. They can be reviewed again, but it is not known who sent them, nor whether they were private: "
+                    + String.join(", ", found.subList(0, Math.min(10, found.size()))));
+            save();
         }
     }
 
@@ -923,9 +1258,36 @@ final class ModelUploadService {
         String character;
         long size;
         long submittedAt;
+        /** Set when an existing model looked like this one at upload time; shown to reviewers. */
+        String similarNote;
 
         String pendingModelId() {
             return PENDING_FOLDER + "/" + file;
+        }
+
+        /** Its entry was lost or edited: a public model always has a game, and one without an uploader was perhaps the private one of somebody. */
+        boolean maybePrivate() {
+            return !isPrivate && (uploaderUuid.equals(NOBODY) || game.isBlank());
+        }
+
+        /** What a reviewer has to know before the approval, or an empty text. */
+        String warning() {
+            return !maybePrivate() ? "" : (uploaderUuid.equals(NOBODY) ? "上传者未知，" : "") + "可能是私人模型，通过后所有人可见";
+        }
+
+        /** Somebody may have edited the file by hand: what is missing gets a value, so that the entry can be reviewed. */
+        Submission mended() {
+            try {
+                uploaderUuid = UUID.fromString(uploaderUuid).toString();
+            } catch (RuntimeException e) {
+                uploaderUuid = NOBODY;
+                isPrivate = false; // it could not be given to anybody
+            }
+            name = name == null || name.isBlank() ? file.substring(0, file.length() - (file.endsWith(".ysm") ? 4 : 0)) : name;
+            uploaderName = uploaderName == null ? "?" : uploaderName;
+            game = nullToEmpty(game);
+            character = nullToEmpty(character);
+            return this;
         }
     }
 
@@ -940,7 +1302,8 @@ final class ModelUploadService {
         final String game;
         final String character;
         int received;
-        long lastActivity = System.currentTimeMillis();
+        final long begun = System.currentTimeMillis();
+        long lastActivity = begun;
 
         UploadSession(long uploadId, String name, int totalBytes, String sha256, boolean isPrivate, String game, String character) {
             this.uploadId = uploadId;

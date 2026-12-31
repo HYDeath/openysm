@@ -11,6 +11,7 @@ import com.elfmcys.yesstevemodel.client.entity.PlayerEntityFrameState;
 import com.elfmcys.yesstevemodel.client.entity.LivingAnimatable;
 import com.elfmcys.yesstevemodel.client.model.ModelAssembly;
 import com.elfmcys.yesstevemodel.client.entity.CustomPlayerEntity;
+import com.elfmcys.yesstevemodel.client.gui.custom.PlainSwitches;
 import com.elfmcys.yesstevemodel.geckolib3.geo.animated.AnimatedGeoModel;
 import com.elfmcys.yesstevemodel.geckolib3.core.AnimatableEntity;
 import com.elfmcys.yesstevemodel.geckolib3.core.event.predicate.AnimationEvent;
@@ -27,7 +28,6 @@ import it.unimi.dsi.fastutil.ints.Int2FloatMaps;
 import it.unimi.dsi.fastutil.ints.Int2FloatOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ReferenceOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2FloatArrayMap;
-import it.unimi.dsi.fastutil.objects.ObjectArrayFIFOQueue;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.entity.Entity;
@@ -62,11 +62,17 @@ public final class PlayerCapability extends CustomPlayerEntity {
         throw new AssertionError();
     }
 
+    /** Settings are kept for this many models of one player. */
+    private static final int MAX_MODELS_WITH_SETTINGS = 256;
+
     private final Int2ReferenceOpenHashMap<MolangVarHolder> molangVarsMap;
 
     private int currentModelHashId;
 
     private volatile Struct serverVarContainer;
+
+    /** The names of the plain switches of the model; null when nobody has asked for them. */
+    private int[] switches;
 
     private volatile String taczAction;
     private volatile long taczActionUntil;
@@ -109,6 +115,7 @@ public final class PlayerCapability extends CustomPlayerEntity {
     public void onModelLoaded(ModelAssembly context) {
         super.onModelLoaded(context);
         this.currentModelHashId = getModelAssembly().getModelData().getHashId();
+        this.switches = null;
     }
 
     @Override
@@ -215,13 +222,16 @@ public final class PlayerCapability extends CustomPlayerEntity {
 
     public void enqueueMolangDelta(int i, Int2FloatMap int2FloatMap) {
         if (!isLocalPlayerModel() && !int2FloatMap.isEmpty()) {
+            if (this.molangVarsMap.size() >= MAX_MODELS_WITH_SETTINGS && !this.molangVarsMap.containsKey(i)) {
+                return;
+            }
             MolangVarHolder varHolder = this.molangVarsMap.computeIfAbsent(i, i2 -> {
                 return new MolangVarHolder();
             });
             if (varHolder.currentVars != null) {
-                varHolder.currentVars.putAll(int2FloatMap);
+                Int2FloatOpenHashMapStruct.putAllLimited(varHolder.currentVars, int2FloatMap);
             } else {
-                varHolder.pendingDeltas.enqueue(int2FloatMap);
+                Int2FloatOpenHashMapStruct.putAllLimited(varHolder.pendingDeltas, int2FloatMap);
             }
             applyMolangDelta(i, int2FloatMap);
             if (i == this.currentModelHashId) {
@@ -262,13 +272,30 @@ public final class PlayerCapability extends CustomPlayerEntity {
     }
 
     public void copyFrom(PlayerCapability playerCapability) {
-        this.molangVarsMap.putAll(playerCapability.molangVarsMap);
+        // The other one keeps its settings: it may be a player who is still here (a page that shows them).
+        playerCapability.molangVarsMap.int2ReferenceEntrySet().forEach(entry -> this.molangVarsMap.put(entry.getIntKey(), entry.getValue().copy()));
         initModelWithTexture(playerCapability.getModelId(), playerCapability.currentTextureName);
         setForceDisabled(playerCapability.isForceDisabled());
         // The action the player is playing (or about to play) must survive the entity replacement.
         copyActionFrom(playerCapability);
-        playerCapability.molangVarsMap.clear();
-        playerCapability.serverVarContainer = null;
+    }
+
+    /**
+     * For a figure on a page that shows {@code other}: takes over what the settings of the model switched on there, such as a hat.
+     * {@link #copyFrom} and the packets carry only what a model keeps in {@code v.roaming}. Does nothing unless both wear the same model
+     * and have started with it, so it may be called again and again. Nothing is sent. TACZ calls it by this name.
+     */
+    public void copySwitchesFrom(PlayerCapability other) {
+        if (other == null || other == this || !isModelReady() || !other.isModelReady() || getModelAssembly() == null || getModelAssembly() != other.getModelAssembly()) {
+            return;
+        }
+        if (!hasStarted() || !other.hasStarted() || isAtWork() || other.isAtWork()) {
+            return;
+        }
+        if (this.switches == null) {
+            this.switches = PlainSwitches.of(getModelAssembly().getModelData().getModelProperties().getExtraAnimationButtons().values());
+        }
+        getEvaluationContext().copyVariables(other.getEvaluationContext(), this.switches);
     }
 
     @Override
@@ -281,15 +308,22 @@ public final class PlayerCapability extends CustomPlayerEntity {
 
         public volatile Int2FloatOpenHashMap currentVars;
 
-        public final ObjectArrayFIFOQueue<Int2FloatMap> pendingDeltas = new ObjectArrayFIFOQueue<>(4);
+        /** Changes that came before the full settings did. */
+        public final Int2FloatOpenHashMap pendingDeltas = new Int2FloatOpenHashMap(4);
 
         private MolangVarHolder() {
         }
 
+        private MolangVarHolder copy() {
+            MolangVarHolder copy = new MolangVarHolder();
+            copy.currentVars = this.currentVars == null ? null : new Int2FloatOpenHashMap(this.currentVars);
+            copy.pendingDeltas.putAll(this.pendingDeltas);
+            return copy;
+        }
+
         public void applyPendingDeltas() {
-            while (!this.pendingDeltas.isEmpty()) {
-                this.currentVars.putAll(this.pendingDeltas.dequeue());
-            }
+            Int2FloatOpenHashMapStruct.putAllLimited(this.currentVars, this.pendingDeltas);
+            this.pendingDeltas.clear();
         }
     }
 }

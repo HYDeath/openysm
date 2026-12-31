@@ -55,9 +55,10 @@ public final class AuthorRow extends OptionRow<Object> {
         int tx = ax + AVATAR_SIZE + 8;
         int textRight = getX() + width - 6;
         int maxTextW = Math.max(40, textRight - tx);
-        g.text(font, Component.literal(name).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD), tx, getY() + 6, -1, false);
+        Component title = Component.literal(name).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD);
+        g.text(font, title, tx, getY() + 6, -1, false);
         if (StringUtils.isNotBlank(role)) {
-            int nameW = font.width(name);
+            int nameW = font.width(title); // bold letters are wider
             g.text(font, Component.literal(role).withStyle(ChatFormatting.GREEN), tx + nameW + 8, getY() + 6, -1, false);
         }
         int commentY = getY() + 17;

@@ -50,6 +50,9 @@ public class FnBinding implements ObjectBinding, ResetVariable {
                         return null;
                     }
                 }
+                if (context.takeSteps(1) == 0) {
+                    return null;
+                }
                 return ctx.callFunctionWithArgs(context, this.cachedIValue, arguments);
             }
             return null;

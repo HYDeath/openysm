@@ -1,0 +1,10 @@
+{
+  "spec": 2,
+  "metadata": {"name": "Alex (test copy of the built-in model, CC 0)", "license": {"type": "CC 0"}},
+  "properties": {"height_scale": 1, "width_scale": 1, "free": true},
+  "files": {"player": {
+    "model": {"main": "models/main.json", "arm": "models/arm.json"},
+    "animation": {"main": "animations/main.animation.json"},
+    "texture": ["textures/gsl.png"]
+  }}
+}

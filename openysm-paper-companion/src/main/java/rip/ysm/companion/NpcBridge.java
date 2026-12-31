@@ -120,6 +120,7 @@ final class NpcBridge implements Listener {
             registerClickAction(Class.forName("de.oliver.fancynpcs.api.actions.ActionManager")
                     .cast(api.getClass().getMethod("getActionManager").invoke(api)));
             registerSpawnListener();
+            registerRemoveListener();
             this.present = true;
             logger.info("[OpenYSM] FancyNpcs detected, NPC YSM model integration enabled");
             return true;
@@ -300,8 +301,7 @@ final class NpcBridge implements Listener {
             if (entityId < 0) {
                 return;
             }
-            logger.info("[OpenYSM] NPC click action '" + actionName + "' on entity " + entityId
-                    + " for " + player.getName());
+            logger.fine(() -> "[OpenYSM] NPC click action '" + actionName + "' on entity " + entityId + " for " + player.getName());
             plugin.onNpcActionOnce(player, entityId, actionName.trim());
         } catch (ReflectiveOperationException | RuntimeException e) {
             logger.fine("[OpenYSM] click action failed: " + e);
@@ -323,6 +323,32 @@ final class NpcBridge implements Listener {
                 true);
     }
 
+    /** {@code /npc remove} and other plugins: the model must go with the NPC, or whoever gets its entity id next is shown as the NPC. */
+    private void registerRemoveListener() {
+        try {
+            Bukkit.getPluginManager().registerEvent(
+                    Class.forName("de.oliver.fancynpcs.api.events.NpcRemoveEvent").asSubclass(Event.class),
+                    this,
+                    EventPriority.MONITOR,
+                    (listener, event) -> handleRemoveEvent(event),
+                    plugin,
+                    true);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logger.warning("[OpenYSM] the removal of NPCs is not noticed with this FancyNpcs version: " + e);
+        }
+    }
+
+    private void handleRemoveEvent(Event event) {
+        try {
+            Object npc = event.getClass().getMethod("getNpc").invoke(event);
+            if (npc != null && npcGetEntityId.invoke(npc) instanceof Integer entityId) {
+                plugin.removeNpcModel(entityId);
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logger.warning("[OpenYSM] NPC removal hook failed: " + e);
+        }
+    }
+
     private void handleSpawnEvent(Event event) {
         try {
             Object npc = event.getClass().getMethod("getNpc").invoke(event);
@@ -335,8 +361,8 @@ final class NpcBridge implements Listener {
             if (model == null || !model.usesYsm() || model.entityId() < 0) {
                 return;
             }
-            logger.info("[OpenYSM] NPC '" + model.name() + "' (entity " + model.entityId()
-                    + ") shown to " + player.getName() + " with model " + model.modelId());
+            // one line for each NPC and each player who comes near: not for the normal log
+            logger.fine(() -> "[OpenYSM] NPC '" + model.name() + "' (entity " + model.entityId() + ") shown to " + player.getName() + " with model " + model.modelId());
             plugin.onNpcShownTo(player, model);
         } catch (ReflectiveOperationException | RuntimeException e) {
             // 一个坏 NPC 不该让整个事件链炸掉。
@@ -467,6 +493,10 @@ final class NpcBridge implements Listener {
             return "FancyNpcs 集成未就绪";
         }
         try {
+            String cannotSave = NpcNativeEditor.cannotSave();
+            if (cannotSave != null) {
+                return cannotSave;
+            }
             Object npc = findByName(npcName);
             if (npc == null) {
                 return "找不到名为 " + npcName + " 的 NPC";
